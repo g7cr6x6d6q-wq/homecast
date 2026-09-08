@@ -1,0 +1,49 @@
+[workspace]
+members = [
+    "crates/airplay-windows-capture",
+    "crates/airplay-sender-core",
+    "crates/homecast",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["g7cr6x6d6q-wq"]
+license = "GPL-2.0-only"
+repository = "https://github.com/g7cr6x6d6q-wq/homecast"
+rust-version = "1.75"
+
+[workspace.dependencies]
+# Protocol pieces from airplay2-rs (audio crate is Unix-only; we use alac-encoder + our RTP).
+airplay-core = { git = "https://github.com/lmcgartland/airplay2-rs", branch = "master" }
+airplay-timing = { git = "https://github.com/lmcgartland/airplay2-rs", branch = "master" }
+airplay-pairing = { git = "https://github.com/lmcgartland/airplay2-rs", branch = "master" }
+
+alac-encoder = "0.3"
+rtrb = "0.3"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Devices",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_Media_KernelStreaming",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Variant",
+] }
+
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true

@@ -1,0 +1,33 @@
+# Build output (cargo rebuilds this)
+/target/
+/dist/
+
+# Local Go toolchain copy (install Go from https://go.dev/dl if you rebuild fairplay_sap)
+/tools/
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs and scratch files
+*.log
+tmp/
+temp/
+tmp_*
+*.pdb
+*.ilk
+*.exp
+
+# Compiled helpers except the one Xbox/AirServer needs
+*.exe
+!native/fairplay-sap/fairplay_sap.exe
+
+# Capture dumps / lab notebooks (not required to build or run)
+/research/fixtures/
+/research/doubletake/
+/research/doubletake-fairplay/

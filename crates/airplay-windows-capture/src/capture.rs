@@ -1,0 +1,478 @@
+//! WASAPI loopback capture implementation (Windows only).
+//!
+//! This is now a **real** implementation that starts an event-driven WASAPI
+//! loopback stream and delivers audio frames over a channel.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+
+
+use windows::core::w;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
+use windows::Win32::Media::Audio::{
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    AvSetMmThreadCharacteristicsW, CreateEventW,
+    GetCurrentThread, SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_TIME_CRITICAL,
+};
+
+use crate::devices::AudioDevice;
+use crate::formats::{airplay_preferred_wave_format, AudioFormat, CaptureConfig, CaptureStats};
+use anyhow::{anyhow, Result};
+
+
+
+pub struct AudioCapture {
+    config: CaptureConfig,
+    selected_device: Option<AudioDevice>,
+
+    // Real capture state
+    running: Arc<AtomicBool>,
+    capture_thread: Option<JoinHandle<()>>,
+
+    // Thread-safe counters for live stats (updated from capture thread)
+    frames_captured: Arc<AtomicU64>,
+    underruns: Arc<AtomicU64>,
+
+    // The actual negotiated format reported by the capture thread (after possible fallback)
+    actual_negotiated_format: Arc<Mutex<Option<AudioFormat>>>,
+
+    // Snapshot fields (set from main thread)
+    stats: CaptureStats,
+}
+
+impl AudioCapture {
+    pub fn new(config: CaptureConfig) -> Self {
+        Self {
+            config,
+            selected_device: None,
+            running: Arc::new(AtomicBool::new(false)),
+            capture_thread: None,
+            frames_captured: Arc::new(AtomicU64::new(0)),
+            underruns: Arc::new(AtomicU64::new(0)),
+            actual_negotiated_format: Arc::new(Mutex::new(None)),
+            stats: CaptureStats::default(),
+        }
+    }
+
+    pub fn new_with_device(config: CaptureConfig, device: AudioDevice) -> Result<Self> {
+        let mut cap = Self::new(config);
+        cap.selected_device = Some(device);
+        Ok(cap)
+    }
+
+    pub fn selected_device(&self) -> Option<&AudioDevice> {
+        self.selected_device.as_ref()
+    }
+
+    /// Starts the WASAPI loopback capture.
+    /// Returns a `Consumer<i16>` from a raw sample ring buffer (allocation-free handoff).
+    pub fn start(&mut self) -> Result<crate::ring_buffer::AudioSampleConsumer> {
+        if self.running.load(Ordering::SeqCst) {
+            return Err(anyhow!("Capture is already running"));
+        }
+
+        let device = self
+            .selected_device
+            .as_ref()
+            .ok_or_else(|| anyhow!("No device selected for capture"))?;
+
+        tracing::info!("Starting real WASAPI loopback capture on: {}", device.name);
+
+        // Raw sample ring (~0.5 s at 48 kHz stereo i16) so resampler never starves.
+        let (producer, consumer) =
+            crate::ring_buffer::create_audio_sample_ring(48_000);
+
+        let device_id = device.id.clone();
+        let running = Arc::clone(&self.running);
+        let format = self.config.format.clone();
+        let frames_captured = Arc::clone(&self.frames_captured);
+        let underruns = Arc::clone(&self.underruns);
+        let actual_format_reporter = Arc::clone(&self.actual_negotiated_format);
+
+        running.store(true, Ordering::SeqCst);
+
+        let handle = thread::spawn(move || {
+            if let Err(e) = capture_thread_main(
+                device_id,
+                running,
+                producer,
+                format,
+                frames_captured,
+                underruns,
+                actual_format_reporter,
+            ) {
+                tracing::error!("WASAPI capture thread exited with error: {:?}", e);
+            }
+        });
+
+        self.capture_thread = Some(handle);
+
+        Ok(consumer)
+    }
+
+    pub fn stop(&mut self) {
+        if !self.running.load(Ordering::SeqCst) {
+            return;
+        }
+
+        tracing::info!("Stopping WASAPI capture...");
+        self.running.store(false, Ordering::SeqCst);
+
+        // Join the thread
+        if let Some(handle) = self.capture_thread.take() {
+            let _ = handle.join();
+        }
+
+        // frame_sender was removed when switching to rtrb ring buffer
+        // Keep the receiver alive so the caller can drain remaining frames if desired
+    }
+
+    pub fn stats(&self) -> CaptureStats {
+        let mut stats = self.stats.clone();
+        stats.frames_captured = self.frames_captured.load(Ordering::Relaxed);
+        stats.underruns = self.underruns.load(Ordering::Relaxed) as u32;
+        stats.is_running = self.running.load(Ordering::SeqCst);
+        stats.current_device = self.selected_device.as_ref().map(|d| d.name.clone());
+
+        // Prefer the real format reported by the capture thread (after possible fallback)
+        if let Ok(guard) = self.actual_negotiated_format.lock() {
+            if let Some(real_format) = *guard {
+                stats.actual_format = Some(real_format);
+            } else {
+                stats.actual_format = Some(self.config.format.clone());
+            }
+        } else {
+            stats.actual_format = Some(self.config.format.clone());
+        }
+        stats
+    }
+
+    /// Returns the actual audio format negotiated by the capture thread.
+    ///
+    /// Reads the live mutex written by the WASAPI thread (not a stale snapshot).
+    pub fn actual_format(&self) -> Option<AudioFormat> {
+        self.actual_negotiated_format
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .or(self.stats.actual_format)
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The actual capture thread.
+fn capture_thread_main(
+    device_id: String,
+    running: Arc<AtomicBool>,
+    mut sample_producer: crate::ring_buffer::AudioSampleProducer,
+    _target_format: AudioFormat,
+    frames_captured: Arc<AtomicU64>,
+    underruns: Arc<AtomicU64>,
+    actual_format_reporter: Arc<Mutex<Option<AudioFormat>>>,
+) -> Result<()> {
+    unsafe {
+        // In windows 0.58+, CoInitializeEx returns HRESULT (not a Rust Result)
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+        // ============================================================
+        // === CRITICAL FOR LOW LATENCY: MMCSS "Pro Audio" Task     ===
+        // ============================================================
+        let mut task_index: u32 = 0;
+        match AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) {
+            Ok(_handle) => {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                tracing::info!("Capture thread boosted with MMCSS 'Pro Audio' + TIME_CRITICAL priority");
+                // Note: We are intentionally not reverting the task in this demo version.
+            }
+            Err(_) => {
+                tracing::warn!("Failed to set MMCSS 'Pro Audio' characteristics. Latency may suffer.");
+            }
+        }
+
+        // === Rest of the capture setup ===
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+
+        let device: IMMDevice = enumerator.GetDevice(&windows::core::HSTRING::from(&device_id))?;
+        let audio_client: IAudioClient = device.Activate::<IAudioClient>(CLSCTX_ALL, None)?;
+
+        // ============================================================
+        // === FORMAT NEGOTIATION: Force 44.1 kHz when possible     ===
+        // Special handling for LOOPBACK: many devices reject 44.1kHz
+        // in loopback mode even if IsFormatSupported says yes.
+        // ============================================================
+        let preferred = airplay_preferred_wave_format();
+        let stream_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        let buffer_duration = 10_000_000; // 10 ms (lower capture lag)
+
+        // What we *deliver* to the ring (always i16).
+        let delivery_format;
+        // How to interpret WASAPI buffer bytes (device mix format).
+        let source_kind;
+        let mut used_fallback = false;
+
+        // First attempt: our preferred 44.1 kHz with loopback
+        let init_result = audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            stream_flags,
+            buffer_duration,
+            0,
+            &preferred.Format as *const _ as *const WAVEFORMATEX,
+            None,
+        );
+
+        if init_result.is_ok() {
+            tracing::info!("Using preferred 44.1 kHz 16-bit stereo for loopback");
+            delivery_format = AudioFormat::airplay_preferred();
+            source_kind = MixSampleKind::Pcm16;
+            *actual_format_reporter.lock().unwrap() = Some(delivery_format);
+        } else {
+            // Fallback: use the device's actual mix format (most reliable for loopback).
+            // On modern Windows this is almost always 48 kHz IEEE float32 stereo.
+            let mix_ptr = audio_client.GetMixFormat()?;
+            let mix = &*mix_ptr;
+            source_kind = detect_mix_sample_kind(mix);
+
+            let fallback_result = audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                stream_flags,
+                buffer_duration,
+                0,
+                mix_ptr,
+                None,
+            );
+
+            if fallback_result.is_ok() {
+                used_fallback = true;
+                // Copy packed WAVEFORMATEX fields before logging / building structs.
+                let mix_rate = mix.nSamplesPerSec;
+                let mix_ch = mix.nChannels;
+                // Always deliver i16 to the sender; sample_rate/channels come from the mix.
+                delivery_format = AudioFormat {
+                    sample_rate: mix_rate,
+                    channels: mix_ch,
+                    bits_per_sample: 16,
+                };
+                // Reporter must match what the ring actually contains (i16), not the mix bit depth.
+                *actual_format_reporter.lock().unwrap() = Some(delivery_format);
+
+                tracing::warn!(
+                    "44.1 kHz not supported in loopback mode — falling back to device mix: {} Hz, {} ch, {} (→ i16)",
+                    mix_rate,
+                    mix_ch,
+                    source_kind.as_str()
+                );
+            } else {
+                if !mix_ptr.is_null() {
+                    windows::Win32::System::Com::CoTaskMemFree(Some(mix_ptr as *const _));
+                }
+                return Err(anyhow::anyhow!(
+                    "Failed to initialize loopback capture (neither preferred nor mix format worked)"
+                ));
+            }
+        }
+
+        tracing::info!(
+            "Final capture format: {} Hz, {} ch, source={} → ring i16{}",
+            delivery_format.sample_rate,
+            delivery_format.channels,
+            source_kind.as_str(),
+            if used_fallback { " (fell back from 44.1 kHz)" } else { "" }
+        );
+
+        let capture_client: IAudioCaptureClient = audio_client.GetService()?;
+        let event_handle = CreateEventW(None, false, false, None)?;
+        audio_client.SetEventHandle(event_handle)?;
+        audio_client.Start()?;
+
+        tracing::info!("WASAPI loopback capture thread started successfully (with MMCSS)");
+
+        while running.load(Ordering::SeqCst) {
+            let wait_result = WaitForSingleObject(event_handle, 100);
+
+            if wait_result != WAIT_OBJECT_0 {
+                continue;
+            }
+
+            let mut buffer: *mut u8 = std::ptr::null_mut();
+            let mut frames_available: u32 = 0;
+            let mut flags: u32 = 0;
+
+            capture_client.GetBuffer(
+                &mut buffer,
+                &mut frames_available,
+                &mut flags,
+                None,
+                None,
+            )?;
+
+            if frames_available > 0 && !buffer.is_null() {
+                let channels = delivery_format.channels as usize;
+                let sample_count = frames_available as usize * channels;
+
+                let mut dropped = 0u64;
+
+                // Convert WASAPI mix samples → i16 for the ring. Getting this wrong
+                // (e.g. reading float32 as i16) produces loud unrecognizable garble.
+                match source_kind {
+                    MixSampleKind::Pcm16 => {
+                        let src = std::slice::from_raw_parts(buffer as *const i16, sample_count);
+                        for &sample in src {
+                            if sample_producer.push(sample).is_err() {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    MixSampleKind::Float32 => {
+                        let src = std::slice::from_raw_parts(buffer as *const f32, sample_count);
+                        for &sample in src {
+                            // Soft clip then scale to full-scale i16
+                            let i16_sample =
+                                (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            if sample_producer.push(i16_sample).is_err() {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    MixSampleKind::Pcm32 => {
+                        let src = std::slice::from_raw_parts(buffer as *const i32, sample_count);
+                        for &sample in src {
+                            // 32-bit PCM → top 16 bits (common WASAPI integer path)
+                            let i16_sample = (sample >> 16) as i16;
+                            if sample_producer.push(i16_sample).is_err() {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    MixSampleKind::Pcm24 => {
+                        // Packed 24-bit little-endian PCM (3 bytes per sample)
+                        let bytes = std::slice::from_raw_parts(
+                            buffer,
+                            sample_count * 3,
+                        );
+                        for i in 0..sample_count {
+                            let o = i * 3;
+                            let raw = (bytes[o] as i32)
+                                | ((bytes[o + 1] as i32) << 8)
+                                | ((bytes[o + 2] as i32) << 16);
+                            // Sign-extend 24 → 32, then take high 16
+                            let signed = if raw & 0x80_0000 != 0 {
+                                raw | !0xFF_FFFF
+                            } else {
+                                raw
+                            };
+                            let i16_sample = (signed >> 8) as i16;
+                            if sample_producer.push(i16_sample).is_err() {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                }
+
+                if dropped > 0 {
+                    underruns.fetch_add(dropped as u64, Ordering::Relaxed);
+                }
+
+                frames_captured.fetch_add(frames_available as u64, Ordering::Relaxed);
+            }
+
+            capture_client.ReleaseBuffer(frames_available)?;
+        }
+
+        audio_client.Stop()?;
+
+        tracing::info!("WASAPI capture thread stopped.");
+        Ok(())
+    }
+}
+
+/// How to interpret bytes from `IAudioCaptureClient::GetBuffer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MixSampleKind {
+    Pcm16,
+    Pcm24,
+    Pcm32,
+    /// IEEE float32 (default shared-mode mix format on Windows)
+    Float32,
+}
+
+impl MixSampleKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pcm16 => "PCM16",
+            Self::Pcm24 => "PCM24",
+            Self::Pcm32 => "PCM32",
+            Self::Float32 => "float32",
+        }
+    }
+}
+
+/// Detect sample type from a WASAPI WAVEFORMATEX / WAVEFORMATEXTENSIBLE.
+///
+/// Shared-mode mix format is almost always WAVE_FORMAT_EXTENSIBLE + IEEE float.
+fn detect_mix_sample_kind(fmt: &WAVEFORMATEX) -> MixSampleKind {
+    const WAVE_FORMAT_PCM: u16 = 0x0001;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 0x0003;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+    match fmt.wFormatTag {
+        WAVE_FORMAT_PCM => match fmt.wBitsPerSample {
+            16 => MixSampleKind::Pcm16,
+            24 => MixSampleKind::Pcm24,
+            32 => MixSampleKind::Pcm32,
+            _ => MixSampleKind::Pcm16,
+        },
+        WAVE_FORMAT_IEEE_FLOAT => MixSampleKind::Float32,
+        WAVE_FORMAT_EXTENSIBLE => {
+            // WAVEFORMATEXTENSIBLE layout: WAVEFORMATEX (18 bytes of header fields +
+            // cbSize) then Samples union, dwChannelMask, SubFormat GUID.
+            // Safe approach: cast when cbSize >= 22.
+            if fmt.cbSize >= 22 {
+                let ext = unsafe {
+                    &*(fmt as *const WAVEFORMATEX as *const windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE)
+                };
+                // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT vs PCM
+                // GUID Data1: 0x00000003 = float, 0x00000001 = PCM (in Microsoft subtype layout)
+                let data1 = ext.SubFormat.data1;
+                match data1 {
+                    0x0000_0003 => MixSampleKind::Float32,
+                    0x0000_0001 => match fmt.wBitsPerSample {
+                        16 => MixSampleKind::Pcm16,
+                        24 => MixSampleKind::Pcm24,
+                        32 => MixSampleKind::Pcm32,
+                        _ => MixSampleKind::Pcm16,
+                    },
+                    // Some drivers use other tags; prefer float when bits==32 (shared mix).
+                    _ if fmt.wBitsPerSample == 32 => MixSampleKind::Float32,
+                    _ if fmt.wBitsPerSample == 16 => MixSampleKind::Pcm16,
+                    _ => MixSampleKind::Float32,
+                }
+            } else if fmt.wBitsPerSample == 32 {
+                MixSampleKind::Float32
+            } else if fmt.wBitsPerSample == 16 {
+                MixSampleKind::Pcm16
+            } else {
+                MixSampleKind::Float32
+            }
+        }
+        // Unknown tag: shared mix is float on modern Windows
+        _ if fmt.wBitsPerSample == 32 => MixSampleKind::Float32,
+        _ if fmt.wBitsPerSample == 16 => MixSampleKind::Pcm16,
+        _ => MixSampleKind::Float32,
+    }
+}
+

@@ -1,0 +1,53 @@
+[package]
+name = "homecast"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "HomeCast — native Windows UI for system audio → AirPlay / HomePod"
+default-run = "homecast"
+
+[[bin]]
+name = "homecast"
+path = "src/main.rs"
+
+[dependencies]
+airplay-sender-core = { path = "../airplay-sender-core" }
+airplay-windows-capture = { path = "../airplay-windows-capture" }
+
+eframe = { version = "0.31", default-features = true, features = ["default_fonts", "glow"] }
+egui = "0.31"
+tokio = { workspace = true, features = ["full", "sync", "rt-multi-thread", "macros", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories = "5"
+
+# Single-instance named mutex (Windows)
+single-instance = "0.3"
+
+# Tray + notifications + local mute
+tray-icon = "0.19"
+winrt-notification = "0.5"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Media",
+    "Media_Control",
+    "Foundation",
+    "Storage_Streams",
+] }
+raw-window-handle = "0.6"
+windows-core = "0.62"
+windows-future = "0.3"
+# SMTC thumbnails are often PNG/WebP; AirServer wants JPEG cover art.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif"] }
+mdns-sd = "0.11"

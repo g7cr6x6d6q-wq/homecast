@@ -1,0 +1,16 @@
+[package]
+name = "airplay-windows-capture"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Low-latency WASAPI loopback audio capture for Windows (system audio for AirPlay streaming)"
+
+[dependencies]
+rtrb.workspace = true
+windows.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

@@ -6,6 +6,7 @@
 
 mod app;
 mod backend;
+mod branding;
 mod media;
 mod settings;
 mod startup;
@@ -89,10 +90,8 @@ fn main() -> eframe::Result<()> {
     // First release launch: install Start Menu + Desktop shortcuts for one-click open.
     #[cfg(not(debug_assertions))]
     {
-        if !crate::startup::start_menu_shortcut_exists() {
-            if let Err(e) = crate::startup::install_app_shortcuts() {
-                tracing::warn!("Could not install app shortcuts: {e:#}");
-            }
+        if let Err(e) = crate::startup::refresh_app_identity() {
+            tracing::warn!("Could not register HomeCast identity: {e:#}");
         }
     }
 
@@ -110,6 +109,7 @@ fn main() -> eframe::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("HomeCast")
+        .with_icon(branding::window_icon())
         .with_inner_size([400.0, 720.0])
         .with_min_inner_size([380.0, 560.0])
         .with_visible(true);

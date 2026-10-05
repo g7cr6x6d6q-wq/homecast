@@ -41,6 +41,25 @@ pub const AIRPLAY_CHANNELS: u32 = 2;
 pub const AIRPLAY_SAMPLES_PER_FRAME: usize = 352; // 8 ms packets
 pub const AIRPLAY_BYTES_PER_FRAME: usize = AIRPLAY_SAMPLES_PER_FRAME * AIRPLAY_CHANNELS as usize * 2;
 
+// Multiply before dividing: rounding the packet rate to 125 Hz sends only
+// 44,000 samples/sec and forces periodic backlog drops from a 44,100 Hz source.
+const FRAME_INTERVAL: Duration = Duration::from_nanos(
+    1_000_000_000 * AIRPLAY_SAMPLES_PER_FRAME as u64 / AIRPLAY_SAMPLE_RATE as u64,
+);
+
+#[derive(Default)]
+struct PacketCadence {
+    remainder: u64,
+}
+
+impl PacketCadence {
+    fn next_interval(&mut self) -> Duration {
+        let numerator = 1_000_000_000 * AIRPLAY_SAMPLES_PER_FRAME as u64 + self.remainder;
+        self.remainder = numerator % AIRPLAY_SAMPLE_RATE as u64;
+        Duration::from_nanos(numerator / AIRPLAY_SAMPLE_RATE as u64)
+    }
+}
+
 /// Statistics reported by the real-time sender.
 #[derive(Debug, Default, Clone)]
 pub struct SenderStats {
@@ -324,7 +343,7 @@ impl WindowsRealTimeSender {
                 let mut last_stats_log = Instant::now();
 
                 // Absolute deadline scheduling (prevents drift, per JITTER.md).
-                let frame_interval = Duration::from_nanos(1_000_000_000 / (AIRPLAY_SAMPLE_RATE as u64 / AIRPLAY_SAMPLES_PER_FRAME as u64));
+                let frame_interval = FRAME_INTERVAL;
 
                 // Helper: drain WASAPI → frame_buffer (shared by prime + hot loop).
                 let drain_capture = |consumer: &mut Consumer<i16>,
@@ -377,7 +396,8 @@ impl WindowsRealTimeSender {
                     );
                 }
 
-                let mut next_deadline = Instant::now() + frame_interval;
+                let mut cadence = PacketCadence::default();
+                let mut next_deadline = Instant::now() + cadence.next_interval();
 
                 loop {
                     // Check for graceful shutdown.
@@ -668,7 +688,7 @@ impl WindowsRealTimeSender {
                     let now = Instant::now();
                     if next_deadline > now {
                         sleep(next_deadline - now);
-                        next_deadline += frame_interval;
+                        next_deadline += cadence.next_interval();
                     } else {
                         let behind = now.saturating_duration_since(next_deadline);
                         if behind > frame_interval {
@@ -676,9 +696,9 @@ impl WindowsRealTimeSender {
                                 "Sender slipped {:?} — resyncing deadline (prevents latency climb)",
                                 behind
                             );
-                            next_deadline = now + frame_interval;
+                            next_deadline = now + cadence.next_interval();
                         } else {
-                            next_deadline += frame_interval;
+                            next_deadline += cadence.next_interval();
                         }
                     }
                 }
@@ -785,5 +805,20 @@ fn apply_realtime_priority() -> Option<HANDLE> {
             warn!("AvSetMmThreadCharacteristicsW('Pro Audio') failed — running without MMCSS boost");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_clock_stays_within_one_sample_after_an_hour() {
+        let packets = AIRPLAY_SAMPLE_RATE as u64 * 3600 / AIRPLAY_SAMPLES_PER_FRAME as u64;
+        let mut cadence = PacketCadence::default();
+        let elapsed: Duration = (0..packets).map(|_| cadence.next_interval()).sum();
+        let expected_samples = packets * AIRPLAY_SAMPLES_PER_FRAME as u64;
+        let drift = (elapsed.as_secs_f64() * AIRPLAY_SAMPLE_RATE as f64 - expected_samples as f64).abs();
+        assert!(drift < 1.0, "packet clock drifted by {drift} samples");
     }
 }

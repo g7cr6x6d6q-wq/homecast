@@ -770,7 +770,7 @@ impl Worker {
 
         let mut need = false;
         if !live {
-            warn!("Health: transport not live (keepalive or sender dropped)");
+            warn!("Health: transport not live (keepalive, sender, or audio capture stopped)");
             need = true;
         } else if pkts == self.last_packets {
             self.stall_ticks = self.stall_ticks.saturating_add(1);

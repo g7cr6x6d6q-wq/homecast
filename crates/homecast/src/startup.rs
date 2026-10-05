@@ -4,7 +4,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use tracing::info;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT, SetCurrentProcessExplicitAppUserModelID};
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
@@ -85,8 +90,12 @@ pub fn start_menu_shortcut_path() -> Result<PathBuf> {
 
 /// `%USERPROFILE%\Desktop\HomeCast.lnk`
 pub fn desktop_shortcut_path() -> Result<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").context("USERPROFILE")?;
-    Ok(PathBuf::from(home).join("Desktop").join("HomeCast.lnk"))
+    unsafe {
+        let path = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None)?;
+        let value = path.to_string();
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(PathBuf::from(value?).join("HomeCast.lnk"))
+    }
 }
 
 pub fn start_menu_shortcut_exists() -> bool {
@@ -97,15 +106,37 @@ pub fn start_menu_shortcut_exists() -> bool {
 
 /// Create or refresh shortcuts so HomeCast opens with one click (no console).
 pub fn install_app_shortcuts() -> Result<()> {
+    install_shortcuts_on_sta(true)
+}
+
+/// Migrate old shortcuts too: their AUMID and icon may be missing.
+pub fn refresh_app_identity() -> Result<()> {
+    unsafe { SetCurrentProcessExplicitAppUserModelID(w!("HomeCast.Desktop"))?; }
+    install_shortcuts_on_sta(false)
+}
+
+fn install_shortcuts_on_sta(force_desktop: bool) -> Result<()> {
+    std::thread::spawn(move || unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = install_shortcuts_inner(force_desktop);
+        CoUninitialize();
+        result
+    }).join().map_err(|_| anyhow::anyhow!("shortcut registration thread panicked"))?
+}
+
+fn install_shortcuts_inner(force_desktop: bool) -> Result<()> {
     let exe = std::env::current_exe().context("current_exe")?;
     let work = exe
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let first_install = !start_menu_shortcut_exists();
     let mut paths = vec![start_menu_shortcut_path()?];
     if let Ok(desk) = desktop_shortcut_path() {
-        paths.push(desk);
+        if force_desktop || first_install || desk.exists() {
+            paths.push(desk);
+        }
     }
 
     for lnk in &paths {
@@ -120,29 +151,32 @@ pub fn install_app_shortcuts() -> Result<()> {
 }
 
 fn create_shortcut(lnk: &std::path::Path, exe: &std::path::Path, work: &std::path::Path) -> Result<()> {
-    let exe_s = exe.to_string_lossy().replace('\'', "''");
-    let work_s = work.to_string_lossy().replace('\'', "''");
-    let lnk_s = lnk.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut('{lnk_s}'); \
-         $s.TargetPath = '{exe_s}'; \
-         $s.WorkingDirectory = '{work_s}'; \
-         $s.Description = 'HomeCast — PC audio to AirPlay'; \
-         $s.Save()"
-    );
-    let status = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-STA",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            &script,
-        ])
-        .status()
-        .context("powershell CreateShortcut")?;
-    if !status.success() {
-        anyhow::bail!("powershell shortcut exit {status}");
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |path: &std::path::Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let exe = wide(exe);
+    let work = wide(work);
+    let lnk = wide(lnk);
+    let icon = wide(&crate::branding::icon_path()?);
+    let mut app_id: Vec<u16> = crate::branding::APP_ID.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(PCWSTR(exe.as_ptr()))?;
+        link.SetWorkingDirectory(PCWSTR(work.as_ptr()))?;
+        link.SetDescription(w!("HomeCast — PC audio to AirPlay"))?;
+        link.SetIconLocation(PCWSTR(icon.as_ptr()), 0)?;
+        let store: IPropertyStore = link.cast()?;
+        let key = windows::Win32::Foundation::PROPERTYKEY {
+            fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5,
+        };
+        // SetValue copies the string. This raw PROPVARIANT borrows app_id;
+        // it has no Drop and must not be passed to PropVariantClear.
+        let mut value = PROPVARIANT::default();
+        (*value.Anonymous.Anonymous).vt = VT_LPWSTR;
+        (*value.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(app_id.as_mut_ptr());
+        store.SetValue(&key, &value)?;
+        store.Commit()?;
+        let persist: IPersistFile = link.cast()?;
+        persist.Save(PCWSTR(lnk.as_ptr()), true)?;
     }
     Ok(())
 }

@@ -104,7 +104,7 @@ impl HomeCastApp {
     }
 
     fn ui_main(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
-        // Entire main surface scrolls so Connect is never clipped off-screen.
+        // Content scrolls independently of the always-visible connection footer.
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -114,15 +114,6 @@ impl HomeCastApp {
 
     fn ui_main_inner(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
         let connected = snap.status == AppStatus::Connected;
-        let selected_is_live = snap
-            .selected
-            .and_then(|i| snap.devices.get(i))
-            .is_some_and(|d| {
-                connected
-                    && snap.connected_ip.as_deref() == Some(d.ip_display.as_str())
-                    && snap.connected_port == Some(d.port)
-            });
-
         // Slightly smaller art so more of the page fits without scrolling.
         let art_size = 168.0;
 
@@ -468,9 +459,14 @@ impl HomeCastApp {
                 });
         });
 
-        ui.add_space(16.0);
+    }
 
-        // ── Primary CTA ──────────────────────────────────────────────────
+    fn ui_connection_actions(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+        let connected = snap.status == AppStatus::Connected;
+        let selected_is_live = snap.selected.and_then(|i| snap.devices.get(i)).is_some_and(|d| {
+            connected && snap.connected_ip.as_deref() == Some(d.ip_display.as_str())
+                && snap.connected_port == Some(d.port)
+        });
         let can_connect = snap.selected.is_some()
             && !matches!(
                 snap.status,
@@ -961,6 +957,13 @@ impl eframe::App for HomeCastApp {
                     self.mark_dirty();
                 }
             }
+        }
+
+        if matches!(self.page, Page::Main) {
+            egui::TopBottomPanel::bottom("connection_actions")
+                .resizable(false)
+                .frame(theme::page_frame())
+                .show(ctx, |ui| self.ui_connection_actions(ui, &snap));
         }
 
         egui::CentralPanel::default()

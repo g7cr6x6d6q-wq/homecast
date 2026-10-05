@@ -103,7 +103,7 @@ impl AudioCapture {
         let handle = thread::spawn(move || {
             if let Err(e) = capture_thread_main(
                 device_id,
-                running,
+                Arc::clone(&running),
                 producer,
                 format,
                 frames_captured,
@@ -112,6 +112,7 @@ impl AudioCapture {
             ) {
                 tracing::error!("WASAPI capture thread exited with error: {:?}", e);
             }
+            running.store(false, Ordering::SeqCst);
         });
 
         self.capture_thread = Some(handle);
@@ -120,10 +121,6 @@ impl AudioCapture {
     }
 
     pub fn stop(&mut self) {
-        if !self.running.load(Ordering::SeqCst) {
-            return;
-        }
-
         tracing::info!("Stopping WASAPI capture...");
         self.running.store(false, Ordering::SeqCst);
 
@@ -140,7 +137,7 @@ impl AudioCapture {
         let mut stats = self.stats.clone();
         stats.frames_captured = self.frames_captured.load(Ordering::Relaxed);
         stats.underruns = self.underruns.load(Ordering::Relaxed) as u32;
-        stats.is_running = self.running.load(Ordering::SeqCst);
+        stats.is_running = self.is_running();
         stats.current_device = self.selected_device.as_ref().map(|d| d.name.clone());
 
         // Prefer the real format reported by the capture thread (after possible fallback)
@@ -154,6 +151,12 @@ impl AudioCapture {
             stats.actual_format = Some(self.config.format.clone());
         }
         stats
+    }
+
+    /// A retained handle does not mean capture is still producing audio.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+            && self.capture_thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 
     /// Returns the actual audio format negotiated by the capture thread.
@@ -171,6 +174,29 @@ impl AudioCapture {
 impl Drop for AudioCapture {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_capture_is_unhealthy_even_with_stale_running_flag() {
+        let mut capture = AudioCapture::new(CaptureConfig::default());
+        capture.running.store(true, Ordering::SeqCst);
+        capture.capture_thread = Some(thread::spawn(|| {}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !capture.capture_thread.as_ref().unwrap().is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!capture.is_running());
+        assert!(!capture.stats().is_running);
+        // Cleanup must also join a thread whose error path cleared the flag.
+        capture.running.store(false, Ordering::SeqCst);
+        capture.stop();
+        assert!(capture.capture_thread.is_none());
     }
 }
 
@@ -475,4 +501,3 @@ fn detect_mix_sample_kind(fmt: &WAVEFORMATEX) -> MixSampleKind {
         _ => MixSampleKind::Float32,
     }
 }
-

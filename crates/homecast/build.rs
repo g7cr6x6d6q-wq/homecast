@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    compile_windows_resources();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PROFILE");
 
@@ -61,4 +62,27 @@ fn main() {
             ),
         }
     }
+}
+
+fn compile_windows_resources() {
+    println!("cargo:rerun-if-changed=assets/homecast.ico");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let icon = manifest.join("assets/homecast.ico").to_string_lossy().replace('\\', "/");
+    let source = out.join("homecast.rc");
+    let resource = out.join("homecast.res");
+    fs::write(&source, format!("1 ICON \"{icon}\"\n")).expect("write icon resource");
+    let sdk_bin = env::var_os("WindowsSdkDir").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("ProgramFiles(x86)").expect("Windows SDK required")).join("Windows Kits/10"))
+        .join("bin");
+    let mut versions: Vec<_> = fs::read_dir(&sdk_bin).expect("Windows SDK bin directory")
+        .filter_map(|e| e.ok().map(|e| e.path())).collect();
+    versions.sort();
+    let compiler = versions.into_iter().rev().map(|p| p.join("x64/rc.exe"))
+        .find(|p| p.is_file()).expect("Windows SDK rc.exe required to embed HomeCast icon");
+    let status = std::process::Command::new(compiler).arg("/nologo")
+        .arg("/fo").arg(&resource).arg(&source).status().expect("run resource compiler");
+    assert!(status.success(), "compile HomeCast icon resource");
+    println!("cargo:rustc-link-arg={}", resource.display());
 }

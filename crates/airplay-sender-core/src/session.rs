@@ -1241,7 +1241,9 @@ impl AirPlaySession {
 
     /// Transport is up (RTSP + sender) and keepalive has not failed.
     pub fn is_transport_live(&self) -> bool {
-        self.is_connected() && self.keepalive_ok()
+        self.is_connected()
+            && self.keepalive_ok()
+            && self.capture.as_ref().is_some_and(|capture| capture.is_running())
     }
 
     /// Label of the last successful connect attempt (FairPlay / HAP / …).
@@ -1696,7 +1698,7 @@ impl AirPlaySession {
             sender_stats,
             capture_stats,
             rtsp_connected: self.rtsp.is_some(),
-            capture_running: self.capture.is_some(),
+            capture_running: self.capture.as_ref().is_some_and(|capture| capture.is_running()),
             keepalive_ok: self.keepalive_ok(),
             connect_path: self.last_connect_path.clone(),
         }

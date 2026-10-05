@@ -18,7 +18,7 @@ pub fn show_disconnected(device_name: &str) {
 
 fn show_toast(title: &str, body: &str) -> Result<(), String> {
     // winrt-notification is the lightest path for classic Win10/11 toasts.
-    winrt_notification::Toast::new(winrt_notification::Toast::POWERSHELL_APP_ID)
+    winrt_notification::Toast::new(crate::branding::APP_ID)
         .title(title)
         .text1(body)
         .show()

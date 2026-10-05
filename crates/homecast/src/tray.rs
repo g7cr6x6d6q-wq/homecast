@@ -124,32 +124,10 @@ pub struct TrayHandle {
 }
 
 fn make_icon() -> Icon {
-    const S: u32 = 32;
-    let mut rgba = vec![0u8; (S * S * 4) as usize];
-    for y in 0..S {
-        for x in 0..S {
-            let i = ((y * S + x) * 4) as usize;
-            let edge = x.min(y).min(S - 1 - x).min(S - 1 - y);
-            if edge < 2 {
-                rgba[i] = 30;
-                rgba[i + 1] = 34;
-                rgba[i + 2] = 42;
-                rgba[i + 3] = 255;
-            } else {
-                rgba[i] = 50;
-                rgba[i + 1] = 120;
-                rgba[i + 2] = 220;
-                rgba[i + 3] = 255;
-            }
-            if (12..20).contains(&y) && (8..24).contains(&x) {
-                rgba[i] = 255;
-                rgba[i + 1] = 255;
-                rgba[i + 2] = 255;
-                rgba[i + 3] = 255;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, S, S).expect("icon")
+    let image = image::load_from_memory(crate::branding::PNG)
+        .expect("embedded HomeCast icon")
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3).to_rgba8();
+    Icon::from_rgba(image.into_raw(), 32, 32).expect("icon")
 }
 
 /// Create tray icon. Call only after the eframe window / message loop exists.

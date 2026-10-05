@@ -94,11 +94,12 @@ function New-HomeCastShortcut([string]$Path) {
     $Sc.TargetPath = $ExePath
     $Sc.WorkingDirectory = $Dist
     $Sc.Description = "HomeCast - PC audio to AirPlay"
+    $Sc.IconLocation = "$ExePath,0"
     $Sc.Save()
     Write-Host "Shortcut: $Path" -ForegroundColor Green
 }
 $StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\HomeCast.lnk"
-$Desktop = Join-Path $env:USERPROFILE "Desktop\HomeCast.lnk"
+$Desktop = Join-Path ([Environment]::GetFolderPath('Desktop')) "HomeCast.lnk"
 try {
     New-HomeCastShortcut $StartMenu
     New-HomeCastShortcut $Desktop

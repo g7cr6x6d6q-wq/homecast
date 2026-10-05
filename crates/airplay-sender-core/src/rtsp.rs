@@ -1046,7 +1046,7 @@ impl RtspSession {
                 // Use battle-tested airplay-timing NTP server (same timestamps as PT=84 path).
                 // Optionally wrap with a side-channel: we can't dual-bind; log at INFO via RUST_LOG
                 // or our thin proxy that reimplements the same wire format with airplay_timing math.
-                match start_logging_ntp_server(self.local_ipv4_addr()).await {
+                match start_logging_ntp_server(self.local_ipv4_addr(), TimingClock::Wall).await {
                     Ok((port, handle)) => {
                         self.local_timing_port = port;
                         self.ntp_log_task = Some(handle);
@@ -1488,7 +1488,7 @@ impl RtspSession {
         if self.local_timing_port == 0 {
             // Prefer logging NTP so we can confirm AirServer PT=82 → our PT=83.
             // iPhone capture shows continuous timing exchange is required for playout.
-            match start_logging_ntp_server(bind_ip).await {
+            match start_logging_ntp_server(bind_ip, TimingClock::ClassicPeer).await {
                 Ok((port, handle)) => {
                     self.local_timing_port = port;
                     self.ntp_log_task = Some(handle);
@@ -3490,13 +3490,27 @@ fn dmap_string(tag: &[u8; 4], s: &str) -> Vec<u8> {
     out
 }
 
-/// NTP timing server for classic RAOP.
-///
-/// Replies in the **peer's NTP domain** (latched from the first PT=82 T1) so
-/// PT=83 and PT=84 stay consistent with AirServer/Xbox (see new_fairplay.pcapng:
-/// peer ~0x83aa… vs our old wall-clock ~0xee14…).
+#[derive(Clone, Copy, Debug)]
+enum TimingClock {
+    Wall,
+    ClassicPeer,
+}
+
+impl TimingClock {
+    fn now(self) -> u64 {
+        match self {
+            Self::Wall => crate::rtp::ntp_now_plus_delay(0),
+            Self::ClassicPeer => crate::rtp::classic_ntp_now(),
+        }
+    }
+}
+
+/// PT=83 must use the same sender clock as PT=84 audio synchronization.
+/// HomePod/AP2 sync uses wall time; classic AirServer sync uses the peer domain.
+/// The request's T1 is echoed unchanged in either mode, not used to select AP2 time.
 async fn start_logging_ntp_server(
     bind_ip: Option<std::net::Ipv4Addr>,
+    clock: TimingClock,
 ) -> Result<(u16, tokio::task::JoinHandle<()>)> {
     let bind_addr: SocketAddr = match bind_ip {
         Some(ip) => SocketAddr::from((ip, 0)),
@@ -3506,8 +3520,9 @@ async fn start_logging_ntp_server(
         .await
         .context("bind logging NTP UDP")?;
     let port = sock.local_addr()?.port();
-    // Fresh session: re-latch peer domain from the next PT=82.
-    crate::rtp::reset_classic_peer_ntp();
+    if matches!(clock, TimingClock::ClassicPeer) {
+        crate::rtp::reset_classic_peer_ntp();
+    }
     let handle = tokio::spawn(async move {
         let mut buf = [0u8; 64];
         let mut n_req: u64 = 0;
@@ -3527,11 +3542,11 @@ async fn start_logging_ntp_server(
                     let client_t1 = u64::from_be_bytes([
                         buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
                     ]);
-                    crate::rtp::note_classic_peer_ntp(client_t1);
-                    // Reply in peer domain (same clock family as PT=84).
-                    let now = crate::rtp::classic_ntp_now();
+                    if matches!(clock, TimingClock::ClassicPeer) {
+                        crate::rtp::note_classic_peer_ntp(client_t1);
+                    }
+                    let now = clock.now();
                     let recv_t = now;
-                    let send_t = now.wrapping_add(0x1000);
                     let mut resp = [0u8; 32];
                     resp[0] = 0x80;
                     resp[1] = 83 | 0x80;
@@ -3539,20 +3554,20 @@ async fn start_logging_ntp_server(
                     // origin = request transmit (bytes 24-31)
                     resp[8..16].copy_from_slice(&buf[24..32]);
                     resp[16..24].copy_from_slice(&recv_t.to_be_bytes());
-                    resp[24..32].copy_from_slice(&send_t.to_be_bytes());
+                    resp[24..32].copy_from_slice(&clock.now().to_be_bytes());
                     let _ = sock.send_to(&resp, from).await;
                     // First few at info for bring-up; rest debug (NTP is tiny UDP on async task,
                     // not on the audio RT thread — frequent INFO was misleading vs pops/dropouts).
                     if n_req <= 5 {
                         info!(
                             "NTP request #{n_req} from {from} seq={seq} — responded PT=83 \
-                             (peer_domain hi=0x{:08x})",
+                             (clock={clock:?} hi=0x{:08x})",
                             (now >> 32) as u32
                         );
                     } else if n_req % 500 == 0 {
                         debug!(
                             "NTP request #{n_req} from {from} seq={seq} — responded PT=83 \
-                             (peer_domain hi=0x{:08x})",
+                             (clock={clock:?} hi=0x{:08x})",
                             (now >> 32) as u32
                         );
                     }
@@ -3566,6 +3581,69 @@ async fn start_logging_ntp_server(
         }
     });
     Ok((port, handle))
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn homepod_timing_reply_matches_audio_sync_clock() {
+        check_timing_clock(TimingClock::Wall).await;
+    }
+
+    #[tokio::test]
+    async fn classic_timing_reply_preserves_peer_clock() {
+        check_timing_clock(TimingClock::ClassicPeer).await;
+    }
+
+    async fn check_timing_clock(clock: TimingClock) {
+        let (port, server) = start_logging_ntp_server(Some(std::net::Ipv4Addr::LOCALHOST), clock)
+            .await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut request = [0u8; 32];
+        request[0] = 0x80;
+        request[1] = 0xd2;
+        request[2..4].copy_from_slice(&7u16.to_be_bytes());
+        // HomePod uses a session-relative clock in its timing requests.
+        request[24..32].copy_from_slice(&(0x83aa7e80u64 << 32).to_be_bytes());
+        client.send_to(&request, (std::net::Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let mut reply = [0u8; 32];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2), client.recv_from(&mut reply),
+        ).await;
+        server.abort();
+        let (len, _) = result.unwrap().unwrap();
+        assert_eq!(len, 32);
+        assert_eq!(reply[1], 0xd3);
+        assert_eq!(&reply[2..4], &request[2..4]);
+        assert_eq!(&reply[8..16], &request[24..32]);
+        let receive_time = u64::from_be_bytes(reply[16..24].try_into().unwrap());
+        let transmit_time = u64::from_be_bytes(reply[24..32].try_into().unwrap());
+        assert!(transmit_time >= receive_time);
+        if matches!(clock, TimingClock::ClassicPeer) {
+            assert!(receive_time.abs_diff(0x83aa7e80u64 << 32) < (2u64 << 32));
+        }
+
+        // Exercise the actual PT=84 serializer, not just a shared clock helper.
+        let mut sender = crate::rtp::RtpSender::new_bound(
+            Some(client.local_addr().unwrap()), Some(std::net::Ipv4Addr::LOCALHOST),
+        ).unwrap();
+        sender.set_render_delay_ms(120);
+        if matches!(clock, TimingClock::ClassicPeer) {
+            sender.enable_classic_clear_raop();
+        }
+        sender.send_ntp_sync(88_200).unwrap();
+        let mut sync = [0u8; 20];
+        let (len, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2), client.recv_from(&mut sync),
+        ).await.unwrap().unwrap();
+        assert_eq!(len, 20);
+        assert_eq!(sync[1], 0xd4);
+        let audio_sync_time = u64::from_be_bytes(sync[8..16].try_into().unwrap());
+        assert!(receive_time.abs_diff(audio_sync_time) < (2u64 << 32),
+            "timing replies and audio sync must share a clock: {receive_time:#x} vs {audio_sync_time:#x}");
+    }
 }
 
 /// Best-effort dump of GET /info binary plist (formats, features, model).

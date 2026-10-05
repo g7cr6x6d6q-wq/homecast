@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use tracing::info;
 use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_LPWSTR;
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink, SHGetKnownFolderPath, FOLDERID_Desktop, KF_FLAG_DEFAULT, SetCurrentProcessExplicitAppUserModelID};
@@ -157,7 +157,6 @@ fn create_shortcut(lnk: &std::path::Path, exe: &std::path::Path, work: &std::pat
     let work = wide(work);
     let lnk = wide(lnk);
     let icon = wide(&crate::branding::icon_path()?);
-    let mut app_id: Vec<u16> = crate::branding::APP_ID.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(exe.as_ptr()))?;
@@ -168,15 +167,30 @@ fn create_shortcut(lnk: &std::path::Path, exe: &std::path::Path, work: &std::pat
         let key = windows::Win32::Foundation::PROPERTYKEY {
             fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5,
         };
-        // SetValue copies the string. This raw PROPVARIANT borrows app_id;
-        // it has no Drop and must not be passed to PropVariantClear.
-        let mut value = PROPVARIANT::default();
-        (*value.Anonymous.Anonymous).vt = VT_LPWSTR;
-        (*value.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(app_id.as_mut_ptr());
+        // PROPVARIANT's Drop calls PropVariantClear, which CoTaskMemFree's the
+        // string. A pointer into a Rust Vec is the wrong heap and crashes startup.
+        let value = propvariant_lpwstr(crate::branding::APP_ID)?;
         store.SetValue(&key, &value)?;
         store.Commit()?;
         let persist: IPersistFile = link.cast()?;
         persist.Save(PCWSTR(lnk.as_ptr()), true)?;
     }
     Ok(())
+}
+
+/// `VT_LPWSTR` allocated with `CoTaskMemAlloc` so `PROPVARIANT`'s destructor can free it.
+fn propvariant_lpwstr(text: &str) -> Result<PROPVARIANT> {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let mem = CoTaskMemAlloc(bytes).cast::<u16>();
+        if mem.is_null() {
+            anyhow::bail!("CoTaskMemAlloc failed");
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), mem, wide.len());
+        let mut value = PROPVARIANT::default();
+        (*value.Anonymous.Anonymous).vt = VT_LPWSTR;
+        (*value.Anonymous.Anonymous).Anonymous.pwszVal = PWSTR(mem);
+        Ok(value)
+    }
 }

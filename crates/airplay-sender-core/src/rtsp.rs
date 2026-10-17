@@ -151,6 +151,9 @@ pub struct RtspSession {
     /// Background gPTP BMCA yield task (HomePod becomes master; we slave for clock).
     #[allow(dead_code)]
     ptp_task: Option<tokio::task::JoinHandle<()>>,
+    buffered_clock: Option<crate::buffered_test::TestClock>,
+    buffered_skip_record: bool,
+    buffered_stream_id: Option<u64>,
 
     /// HomePod PTP master clock ID from BMCA (needed for PT=87 sync packets).
     ptp_master_clock_id: Option<[u8; 8]>,
@@ -230,6 +233,9 @@ impl RtspSession {
             paired: false,
             events_stream: None,
             ptp_task: None,
+            buffered_clock: None,
+            buffered_skip_record: false,
+            buffered_stream_id: None,
             ptp_master_clock_id: None,
             classic_start_seq: 0,
             classic_start_rtptime: 0,
@@ -471,6 +477,19 @@ impl RtspSession {
                 return Err(anyhow::anyhow!("SETUP Phase 1 failed: {e}"));
             }
 
+            if self.stream_type == 103 {
+                if self.buffered_skip_record {
+                    info!("BUFFERED TEST: receiver requested skipRecord; omitting RECORD");
+                } else {
+                    self.record().await.context("Buffered RECORD before stream SETUP failed")?;
+                }
+                if let Err(e) = self.setup_phase2().await {
+                    self.best_effort_teardown().await;
+                    return Err(e.context("Buffered stream SETUP failed"));
+                }
+                return Ok(());
+            }
+
             if let Err(e) = self.setup_phase2().await {
                 self.best_effort_teardown().await;
                 return Err(anyhow::anyhow!("SETUP Phase 2 failed: {e}"));
@@ -537,6 +556,128 @@ impl RtspSession {
 
     pub fn set_stream_type(&mut self, t: u32) {
         self.stream_type = t;
+    }
+
+    /// Bounded diagnostic handshake without capturing or transmitting source audio.
+    pub async fn probe_buffered_setup(&mut self) -> Result<()> {
+        self.set_stream_type(103);
+        self.set_skip_announce(true);
+        self.set_pair_enabled(true);
+        self.set_prefer_hap_audio_shk(true);
+        self.set_audio_format(0x80000);
+        self.set_compression_type(2);
+        let result = async {
+            self.connect().await?;
+            self.start_audio_session("").await?;
+            let audio = self.start_buffered_test_playback().await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            info!("BUFFERED SETUP PROBE PASSED: paired, type103 accepted, media TCP connected, PTP probes answered, rate-1 anchor accepted; no source audio sent");
+            drop(audio);
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        self.best_effort_teardown().await;
+        result
+    }
+
+    /// Setup only: source capture and media transmission remain stopped.
+    pub async fn probe_realtime_ptp_setup(&mut self) -> Result<()> {
+        self.set_stream_type(96);
+        self.set_skip_announce(true);
+        self.set_pair_enabled(true);
+        self.set_audio_format(0x40000);
+        self.set_compression_type(2);
+        let result = async {
+            self.connect().await?;
+            self.start_audio_session("").await?;
+            let clock = self.prepare_realtime_ptp_clock().await?;
+            for _ in 0..10 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                clock.time()?;
+            }
+            info!("REALTIME PTP SETUP PROBE PASSED: pairing, type96, RECORD, reachable control port, measured receiver clock; no media sent");
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        self.best_effort_teardown().await;
+        result
+    }
+
+    pub(crate) async fn prepare_realtime_ptp_clock(&mut self) -> Result<crate::buffered_test::ClockHandle> {
+        anyhow::ensure!(self.stream_type == 96 && crate::buffered_test::realtime_ptp_enabled(), "Realtime PTP probe must be explicitly enabled");
+        anyhow::ensure!(self.use_ptp_timing, "Realtime PTP test requires timingProtocol=PTP");
+        anyhow::ensure!(self.transport.as_ref().and_then(|t| t.control_port).is_some_and(|p| p != 0), "Realtime PTP needs a receiver control port");
+        let body = buffered_peer_body(self.control_addr.ip(), &self.local_ipv4_string().context("Missing local address")?)?;
+        self.buffered_command("SETPEERS", &body).await?;
+        let clock = self.buffered_clock.as_ref().context("No measured PTP clock")?;
+        clock.wait_for_exchange().await?;
+        let handle = clock.handle();
+        let (id, ns) = handle.time()?;
+        info!("REALTIME PTP TEST: measured clock ready id={id:02x?} ns={ns}; source capture stopped");
+        Ok(handle)
+    }
+
+    /// Lab-only buffered start. An accepted anchor alone is not evidence of audible playback.
+    pub(crate) async fn start_buffered_test_playback(&mut self) -> Result<crate::buffered_test::TcpAudio> {
+        anyhow::ensure!(self.stream_type == 103, "Buffered anchor requires type 103");
+        self.buffered_clock.as_ref().context("No buffered test clock")?;
+        // Some receivers only follow clocks from SETPEERS, even after session SETUP.
+        // Establish the media channel before clock readiness/anchor negotiation.
+        // Keep this exact connection for the sender; opening and closing a probe
+        // connection would end the receiver's buffered stream.
+        let target = self.audio_addr().context("Buffered SETUP returned no dataPort")?;
+        let key = self.encryption_key.context("Buffered SETUP returned no audio key")?;
+        let mut audio = tokio::task::spawn_blocking(move || crate::buffered_test::TcpAudio::connect(target, key))
+            .await?.context("Buffered TCP connect failed")?;
+        let mut mode = plist::Dictionary::new();
+        mode.insert("audioMode".into(), plist::Value::String(self.audio_mode.clone()));
+        let mut mode_body = Vec::new();
+        plist::Value::Dictionary(mode).to_writer_binary(&mut mode_body)?;
+        self.buffered_command_at("POST", "/audioMode", &mode_body).await?;
+        // SETPEERS is an array of address strings, NOT timingPeerInfo dictionaries.
+        let body = buffered_peer_body(self.control_addr.ip(), &self.local_ipv4_string().context("Missing local address")?)?;
+        self.buffered_command("SETPEERS", &body).await?;
+        self.buffered_clock.as_ref().unwrap().wait_for_exchange().await?;
+        audio.prime_silence().await?;
+        let first_buffered_timestamp = audio.timestamp.wrapping_sub(352);
+        // Retry explicit receiver rejections before starting capture. Each attempt
+        // chooses a future anchor; no samples have been committed yet.
+        for attempt in 0..8 {
+            let (clock_id, clock_now) = self.buffered_clock.as_ref().unwrap().playback_time()?;
+            let id = u64::from_be_bytes(clock_id);
+            let anchor = clock_now + 2_000_000_000;
+            let body = buffered_anchor_body_for_stream(id, anchor, first_buffered_timestamp, self.buffered_stream_id);
+            match self.buffered_command("SETRATEANCHORTIME", &body).await {
+                Ok(()) => {
+                    info!("BUFFERED TEST: rate=1 anchor accepted, RTP={first_buffered_timestamp} at network_ns={anchor}, clock={id}, nominal lead=2000ms");
+                    return Ok(audio);
+                }
+                Err(e) if attempt < 7 => { warn!("Buffered anchor attempt {} rejected: {e}", attempt + 1); tokio::time::sleep(Duration::from_millis(500)).await; }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn buffered_command(&mut self, method: &str, body: &[u8]) -> Result<()> {
+        let uri = self.session_request_uri();
+        self.buffered_command_at(method, &uri, body).await
+    }
+
+    async fn buffered_command_at(&mut self, method: &str, uri: &str, body: &[u8]) -> Result<()> {
+        let headers = format!("{method} {uri} RTSP/1.0\r\n{}Content-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n", self.apple_headers(), body.len());
+        let mut request = headers.into_bytes();
+        request.extend_from_slice(body);
+        self.send_request(&request).await.map_err(|e| anyhow::anyhow!("Buffered {method} send failed: {e}"))?;
+        let response = self.read_response().await.map_err(|e| anyhow::anyhow!("Buffered {method} response failed: {e}"))?;
+        self.cseq += 1;
+        info!("BUFFERED TEST: {method} {uri} -> {} {}", response.status_code, response.reason);
+        if !response.is_success() {
+            warn!("BUFFERED TEST: {method} rejected; body_bytes={}, headers={:?}", response.body.len(), response.headers);
+            if let Ok(value) = plist::from_bytes::<plist::Value>(&response.body) {
+                warn!("BUFFERED TEST: {method} rejection plist: {value:?}");
+            }
+        }
+        anyhow::ensure!(response.is_success(), "{method} rejected: {} {}", response.status_code, response.reason);
+        Ok(())
     }
 
     pub fn set_audio_format(&mut self, fmt: u32) {
@@ -1033,10 +1174,19 @@ impl RtspSession {
     /// AirSend (working Windows→HomePod): TimingProtocol::Ntp + live NtpTimingServer.
     /// Override: AIRPLAY_TIMING=PTP for the PTP/BMCA path.
     async fn setup_phase1(&mut self) -> Result<()> {
-        let use_ptp = std::env::var("AIRPLAY_TIMING")
+        let use_ptp = self.stream_type == 103 || std::env::var("AIRPLAY_TIMING")
             .map(|v| v.eq_ignore_ascii_case("ptp"))
             .unwrap_or(false);
         self.use_ptp_timing = use_ptp;
+
+        if self.stream_type == 103 || crate::buffered_test::realtime_ptp_enabled() {
+            let local = self.local_ipv4_addr().context("Buffered test needs a reachable local IPv4")?;
+            // Keep the session's advertised clock identity and wire master identical.
+            let id = crate::buffered_test::now_ns().to_be_bytes();
+            self.buffered_clock = Some(crate::buffered_test::TestClock::start(local.into(), self.control_addr.ip(), id).await
+                .context("Cannot start buffered PTP test clock on UDP 319/320")?);
+            self.ptp_master_clock_id = Some(id);
+        }
 
         if self.local_timing_port == 0 {
             if use_ptp {
@@ -1089,7 +1239,13 @@ impl RtspSession {
             let peer = TimingPeerInfo {
                 addresses,
                 id: self.session_uuid.clone(),
-                supports_clock_port_matching_override: true,
+                // A follower does not advertise its local clock as the
+                // grandmaster. Let the receiver retain its elected timeline.
+                clock_id: if (self.stream_type == 103 || crate::buffered_test::realtime_ptp_enabled()) && std::env::var("AIRPLAY_PTP_FOLLOW").is_ok_and(|v| v == "1") {
+                    None
+                } else { self.ptp_master_clock_id.map(u64::from_be_bytes) },
+                supports_clock_port_matching_override: self.stream_type != 103,
+                device_type: (self.stream_type == 103).then_some(0),
             };
             (Some(peer.clone()), Some(vec![peer]))
         } else {
@@ -1107,6 +1263,10 @@ impl RtspSession {
             },
             timing_peer_info,
             timing_peer_list,
+            name: (self.stream_type == 103).then(|| "HomeCast".to_string()),
+            mac_address: (self.stream_type == 103).then(|| self.client_device_id.clone()),
+            group_uuid: (self.stream_type == 103).then(|| self.session_uuid.clone()),
+            group_contains_group_leader: (self.stream_type == 103).then_some(false),
         };
 
         let mut plist_body = Vec::new();
@@ -1135,7 +1295,7 @@ impl RtspSession {
         );
         info!("SETUP request URI: {}", self.rtsp_uri());
 
-        let response = match self.send_setup_plist(&plist_body).await {
+        let mut response = match self.send_setup_plist(&plist_body).await {
             Ok(r) => r,
             Err(e) => {
                 // AirServer Xbox has been observed to hard-close the TCP connection
@@ -1152,6 +1312,12 @@ impl RtspSession {
             response.reason,
             response.body.len()
         );
+        if self.stream_type == 103 {
+            if let Ok(plist::Value::Dictionary(fields)) = plist::from_bytes(&response.body) {
+                info!("BUFFERED TEST: receiver timingPeerInfo={:?}", fields.get("timingPeerInfo"));
+                self.buffered_skip_record = fields.get("skipRecord").and_then(plist::Value::as_boolean).unwrap_or(false);
+            }
+        }
 
         if !response.is_success() {
             if !response.body.is_empty() {
@@ -1174,6 +1340,23 @@ impl RtspSession {
             );
         }
 
+        if self.stream_type == 103 && std::env::var("AIRPLAY_PTP_FOLLOW").is_ok_and(|v| v == "1") {
+            if let Some(clock_id) = plist::from_bytes::<plist::Value>(&response.body).ok()
+                .and_then(|v| v.as_dictionary()?.get("timingPeerInfo")?.as_dictionary()?.get("ClockID").cloned()) {
+                let mut setup = plist::from_bytes::<plist::Value>(&plist_body)?;
+                let fields = setup.as_dictionary_mut().unwrap();
+                fields.get_mut("timingPeerInfo").unwrap().as_dictionary_mut().unwrap().insert("ClockID".into(), clock_id.clone());
+                for peer in fields.get_mut("timingPeerList").unwrap().as_array_mut().unwrap() {
+                    peer.as_dictionary_mut().unwrap().insert("ClockID".into(), clock_id.clone());
+                }
+                let mut updated = Vec::new();
+                setup.to_writer_binary(&mut updated)?;
+                self.cseq += 1;
+                response = self.send_setup_plist(&updated).await?;
+                info!("BUFFERED TEST: session timeline refresh clock={clock_id:?} -> {} {}", response.status_code, response.reason);
+                anyhow::ensure!(response.is_success(), "Receiver rejected followed timeline refresh");
+            }
+        }
         if let Some(sid) = Self::parse_session_id(&response) {
             self.session_id = Some(sid.clone());
             info!("Phase 1 Session header: {}", sid);
@@ -1252,7 +1435,10 @@ impl RtspSession {
 
         // ALAC magic cookie only when ct=ALAC. LPCM needs no asc.
         let asc = if self.compression_type == 2 {
-            let alac_fmt = alac_encoder::FormatDescription::alac(44100.0, 352, 2);
+            let alac_fmt = if self.stream_type == 103 {
+                anyhow::ensure!(self.audio_format == 0x80000, "Buffered test requires 24-bit ALAC format");
+                crate::buffered_test::alac_format()
+            } else { alac_encoder::FormatDescription::alac(44100.0, 352, 2) };
             let alac_enc = alac_encoder::AlacEncoder::new(&alac_fmt);
             let magic_cookie = alac_enc.magic_cookie().to_vec();
             info!(
@@ -1278,13 +1464,14 @@ impl RtspSession {
         let stream_def = StreamDef {
             stream_type: self.stream_type, // 96 realtime / 103 buffered
             audio_format: self.audio_format,
+            audio_format_index: (self.stream_type == 103).then_some(19),
             audio_mode: self.audio_mode.clone(),
             sample_rate: 44100,
             ct: self.compression_type,
             control_port: self.local_control_port,
             is_media: true,
-            latency_min: self.latency_min_samples,
-            latency_max: self.latency_max_samples,
+            latency_min: (self.stream_type != 103).then_some(self.latency_min_samples),
+            latency_max: (self.stream_type != 103).then_some(self.latency_max_samples),
             shk: shk_bytes,
             asc,
             spf: 352,
@@ -1340,6 +1527,15 @@ impl RtspSession {
         }
 
         let mut transport = Self::parse_transport_header(&response);
+        if self.stream_type == 103 {
+            if let Ok(plist::Value::Dictionary(fields)) = plist::from_bytes(&response.body) {
+                info!("BUFFERED TEST: stream SETUP response={fields:?}");
+                self.buffered_stream_id = fields.get("streams").and_then(plist::Value::as_array)
+                    .and_then(|s| s.first()).and_then(plist::Value::as_dictionary)
+                    .and_then(|s| s.get("streamID"))
+                    .and_then(|v| v.as_unsigned_integer().or_else(|| v.as_signed_integer().map(|v| v as u64)));
+            }
+        }
         if let Ok(plist_ports) = parse_setup_ports_from_plist(&response.body) {
             if let Some(dp) = plist_ports.data_port {
                 transport.server_port = Some(dp);
@@ -1620,7 +1816,9 @@ impl RtspSession {
         }
 
         // iPhone RECORD is minimal: no Session, no Range, no RTP-Info.
-        let request = if classic {
+        let request = if self.stream_type == 103 {
+            format!("RECORD {uri} RTSP/1.0\r\n{}\r\n", self.apple_headers())
+        } else if classic {
             format!(
                 "RECORD {uri} RTSP/1.0\r\n\
                  {}\
@@ -1670,6 +1868,8 @@ impl RtspSession {
             info!(
                 "Classic FLUSH deferred until RTP is flowing (timeline seq={start_seq};rtptime={start_rtptime})"
             );
+        } else if self.stream_type == 103 {
+            info!("BUFFERED TEST: skipping realtime FLUSH before stream SETUP");
         } else if self.skip_flush_after_record || self.force_legacy_setup {
             info!("Skipping FLUSH after RECORD (legacy path)");
         } else if let Err(e) = self.flush(start_seq, start_rtptime).await {
@@ -1691,7 +1891,9 @@ impl RtspSession {
         }
 
         // Only run gPTP when SETUP negotiated PTP. NTP sessions stay on NtpTimingServer + PT=84.
-        if self.use_ptp_timing {
+        if self.buffered_clock.is_some() {
+            info!("BUFFERED TEST: PTP master already running before SETUP/RECORD");
+        } else if self.use_ptp_timing {
             info!("SETUP used PTP — starting gPTP master/BMCA after RECORD");
             self.start_ptp_bmca_yield().await;
         } else {
@@ -2118,6 +2320,9 @@ impl RtspSession {
     }
 
     fn clear_local_session_state(&mut self) {
+        self.buffered_clock.take();
+        self.buffered_skip_record = false;
+        self.buffered_stream_id = None;
         self.audio_port = None;
         self.transport = None;
     }
@@ -2970,7 +3175,31 @@ impl RtspSession {
         }
     }
 
+    // Dropping a timed-out connection is required: a partially read encrypted
+    // frame cannot safely be reused, and its cipher counters may have advanced.
+    fn invalidate_control_connection(&mut self) {
+        self.stream = None;
+        self.control_cipher = None;
+        self.session_id = None;
+    }
+
     async fn send_request(&mut self, data: &[u8]) -> Result<()> {
+        let result =
+            tokio::time::timeout(Duration::from_secs(6), self.send_request_inner(data)).await;
+        match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                self.invalidate_control_connection();
+                Err(error)
+            }
+            Err(_) => {
+                self.invalidate_control_connection();
+                anyhow::bail!("RTSP control write timed out after 6s; connection discarded")
+            }
+        }
+    }
+
+    async fn send_request_inner(&mut self, data: &[u8]) -> Result<()> {
         let stream = self.stream.as_mut().context("Not connected")?;
         if let Some(ref mut cipher) = self.control_cipher {
             let encrypted = cipher
@@ -3037,10 +3266,32 @@ impl RtspSession {
     }
 
     async fn read_response(&mut self) -> Result<RtspResponse> {
-        if self.control_cipher.is_some() {
-            self.read_response_encrypted().await
-        } else {
-            self.read_response_plaintext().await
+        self.read_response_with_timeout(Duration::from_secs(6))
+            .await
+    }
+
+    async fn read_response_with_timeout(&mut self, deadline: Duration) -> Result<RtspResponse> {
+        let response = tokio::time::timeout(deadline, async {
+            if self.control_cipher.is_some() {
+                self.read_response_encrypted().await
+            } else {
+                self.read_response_plaintext().await
+            }
+        })
+        .await;
+        match response {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => {
+                self.invalidate_control_connection();
+                Err(error)
+            }
+            Err(_) => {
+                self.invalidate_control_connection();
+                anyhow::bail!(
+                    "RTSP control response timed out after {:?}; connection discarded",
+                    deadline
+                )
+            }
         }
     }
 
@@ -3309,6 +3560,14 @@ struct SetupPhase1Request {
     timing_peer_info: Option<TimingPeerInfo>,
     #[serde(rename = "timingPeerList", skip_serializing_if = "Option::is_none")]
     timing_peer_list: Option<Vec<TimingPeerInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(rename = "macAddress", skip_serializing_if = "Option::is_none")]
+    mac_address: Option<String>,
+    #[serde(rename = "groupUUID", skip_serializing_if = "Option::is_none")]
+    group_uuid: Option<String>,
+    #[serde(rename = "groupContainsGroupLeader", skip_serializing_if = "Option::is_none")]
+    group_contains_group_leader: Option<bool>,
 }
 
 /// PTP peer info (PascalCase keys as reverse-engineered).
@@ -3318,13 +3577,103 @@ struct TimingPeerInfo {
     addresses: Vec<String>,
     #[serde(rename = "ID")]
     id: String,
+    #[serde(rename = "ClockID", skip_serializing_if = "Option::is_none")]
+    clock_id: Option<u64>,
     #[serde(rename = "SupportsClockPortMatchingOverride")]
     supports_clock_port_matching_override: bool,
+    #[serde(rename = "DeviceType", skip_serializing_if = "Option::is_none")]
+    device_type: Option<u8>,
 }
 
 #[derive(serde::Serialize, Debug)]
 struct SetupPhase2Request {
     streams: Vec<StreamDef>,
+}
+
+fn buffered_peer_body(receiver: std::net::IpAddr, local: &str) -> Result<Vec<u8>> {
+    let peers = vec![receiver.to_string(), local.to_string()];
+    let mut body = Vec::new();
+    plist::to_writer_binary(&mut body, &peers)?;
+    Ok(body)
+}
+
+/// Fixed-width integer objects match the reference sender's anchor encoding.
+/// Keep this limited to the five known numeric fields, including fraction bits.
+#[cfg(test)]
+fn buffered_anchor_body(clock_id: u64, anchor_ns: u64, rtp_time: u32) -> Vec<u8> {
+    buffered_anchor_body_for_stream(clock_id, anchor_ns, rtp_time, None)
+}
+
+fn buffered_anchor_body_for_stream(clock_id: u64, anchor_ns: u64, rtp_time: u32, stream_id: Option<u64>) -> Vec<u8> {
+    let mut keys = vec!["networkTimeTimelineID", "networkTimeSecs", "networkTimeFrac", "rtpTime", "rate"];
+    let fraction = ((((anchor_ns % 1_000_000_000) as u128) << 64) / 1_000_000_000) as u64;
+    let mut values = vec![clock_id, anchor_ns / 1_000_000_000, fraction, rtp_time as u64, 1];
+    if let Some(id) = stream_id { keys.push("streamID"); values.push(id); }
+    let count = keys.len();
+    let mut body = b"bplist00".to_vec();
+    let mut offsets = vec![body.len() as u8];
+    body.push(0xd0 | count as u8);
+    body.extend(1u8..=(2 * count) as u8);
+    for key in keys {
+        offsets.push(body.len() as u8);
+        if key.len() < 15 { body.push(0x50 | key.len() as u8); }
+        else { body.extend_from_slice(&[0x5f, 0x10, key.len() as u8]); }
+        body.extend_from_slice(key.as_bytes());
+    }
+    for value in values {
+        offsets.push(body.len() as u8);
+        body.push(0x13);
+        body.extend_from_slice(&value.to_be_bytes());
+    }
+    let table_offset = body.len() as u64;
+    body.extend_from_slice(&offsets);
+    body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 1, 1]);
+    body.extend_from_slice(&(1 + 2 * count as u64).to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&table_offset.to_be_bytes());
+    body
+}
+
+#[cfg(test)]
+mod buffered_protocol_tests {
+    #[test]
+    fn negotiated_stream_identity_preserves_all_64_bits() {
+        for id in [1, i64::MAX as u64, 1u64 << 63, u64::MAX] {
+            let body = super::buffered_anchor_body_for_stream(99, 115_800_123_000_000, 352, Some(id));
+            let value = plist::Value::from_reader(std::io::Cursor::new(body)).unwrap();
+            let fields = value.as_dictionary().unwrap();
+            assert_eq!(fields.len(), 6);
+            assert_eq!(fields["streamID"].as_signed_integer().unwrap() as u64, id);
+            assert_eq!(fields["rate"].as_signed_integer(), Some(1));
+        }
+    }
+    #[test]
+    fn anchor_round_trips_fixed_width_integers_and_fraction_bits() {
+        for (id, ns, rtp) in [(0x58d3496baedc0008, 113_800_900_000_000, 0), (u64::MAX, 113_800_100_000_000, u32::MAX)] {
+            let body = super::buffered_anchor_body(id, ns, rtp);
+            let value = plist::Value::from_reader(std::io::Cursor::new(&body)).unwrap();
+            let fields = value.as_dictionary().unwrap();
+            assert_eq!(fields.len(), 5);
+            assert_eq!(fields["networkTimeTimelineID"].as_signed_integer().unwrap() as u64, id);
+            assert_eq!(fields["networkTimeSecs"].as_signed_integer(), Some((ns / 1_000_000_000) as i64));
+            assert_eq!(fields["networkTimeFrac"].as_signed_integer().unwrap() as u64,
+                ((((ns % 1_000_000_000) as u128) << 64) / 1_000_000_000) as u64);
+            assert_eq!(fields["rtpTime"].as_signed_integer(), Some(rtp as i64));
+            assert_eq!(fields["rate"].as_signed_integer(), Some(1));
+            let trailer = body.len() - 32;
+            let table = u64::from_be_bytes(body[trailer + 24..].try_into().unwrap()) as usize;
+            for offset in &body[table + 6..table + 11] { assert_eq!(body[*offset as usize], 0x13); }
+        }
+    }
+    #[test]
+    fn setpeers_is_a_bare_receiver_then_sender_address_array() {
+        let body = super::buffered_peer_body("192.168.1.117".parse().unwrap(), "192.168.1.234").unwrap();
+        let decoded = plist::Value::from_reader(std::io::Cursor::new(body)).unwrap();
+        let peers = decoded.as_array().expect("SETPEERS root must be an array");
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].as_string(), Some("192.168.1.117"));
+        assert_eq!(peers[1].as_string(), Some("192.168.1.234"));
+    }
 }
 
 /// Stream definition matching airplay2-rs / AirSend `StreamDef`.
@@ -3334,6 +3683,8 @@ struct StreamDef {
     stream_type: u32,
     #[serde(rename = "audioFormat")]
     audio_format: u32,
+    #[serde(rename = "audioFormatIndex", skip_serializing_if = "Option::is_none")]
+    audio_format_index: Option<u32>,
     #[serde(rename = "audioMode")]
     audio_mode: String,
     #[serde(rename = "sr")]
@@ -3343,10 +3694,10 @@ struct StreamDef {
     control_port: u16,
     #[serde(rename = "isMedia")]
     is_media: bool,
-    #[serde(rename = "latencyMin")]
-    latency_min: u32,
-    #[serde(rename = "latencyMax")]
-    latency_max: u32,
+    #[serde(rename = "latencyMin", skip_serializing_if = "Option::is_none")]
+    latency_min: Option<u32>,
+    #[serde(rename = "latencyMax", skip_serializing_if = "Option::is_none")]
+    latency_max: Option<u32>,
     /// 32-byte ChaCha20-Poly1305 stream key (must be plist Data, not int array).
     /// Empty + skip when omit_shk (clear RTP trial).
     #[serde(with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
@@ -3581,6 +3932,63 @@ async fn start_logging_ntp_server(
         }
     });
     Ok((port, handle))
+}
+
+#[cfg(test)]
+mod control_timeout_tests {
+    use super::*;
+
+    async fn receiver(response: &[u8], encrypted: bool) -> (RtspSession, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect(address).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.write_all(response).await.unwrap();
+        let mut session = RtspSession::new(address);
+        session.stream = Some(client);
+        session.session_id = Some("test-session".into());
+        if encrypted {
+            session.control_cipher = Some(ControlCipher::new([0; 32], [1; 32]));
+        }
+        (session, peer)
+    }
+
+    #[tokio::test]
+    async fn silent_receiver_and_partial_responses_discard_connection() {
+        for (response, encrypted) in [
+            (&b""[..], false),
+            (
+                &b"RTSP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nab"[..],
+                false,
+            ),
+            (&b"\x04\x00ab"[..], true),
+        ] {
+            // Keep the peer open: EOF must not be what releases the blocked reader.
+            let (mut session, _peer) = receiver(response, encrypted).await;
+            let error = session
+                .read_response_with_timeout(Duration::from_millis(50))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("timed out"), "{error}");
+            assert!(session.stream.is_none());
+            assert!(session.control_cipher.is_none());
+            assert!(session.session_id.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_response_preserves_connection() {
+        let (mut session, _peer) =
+            receiver(b"RTSP/1.0 200 OK\r\nContent-Length: 4\r\n\r\ntest", false).await;
+        let response = session
+            .read_response_with_timeout(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, 200);
+        assert_eq!(response.body, b"test");
+        assert!(session.stream.is_some());
+        assert!(session.session_id.is_some());
+    }
 }
 
 #[cfg(test)]

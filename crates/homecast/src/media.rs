@@ -16,6 +16,15 @@ use windows_future::{AsyncStatus, IAsyncOperation};
 
 // ── Now playing ─────────────────────────────────────────────────────────────
 
+/// Controls explicitly supported by the current Windows media session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaControls {
+    pub play: bool,
+    pub pause: bool,
+    pub previous: bool,
+    pub next: bool,
+}
+
 /// Snapshot of whatever Windows is currently showing as media metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NowPlaying {
@@ -26,13 +35,10 @@ pub struct NowPlaying {
     pub artwork_jpeg: Option<Vec<u8>>,
     /// True when SMTC reports Playing (for the transport button).
     pub playing: bool,
+    pub controls: MediaControls,
 }
 
 impl NowPlaying {
-    pub fn is_empty(&self) -> bool {
-        self.title.trim().is_empty() && self.artist.trim().is_empty()
-    }
-
     pub fn fingerprint(&self) -> String {
         format!(
             "{}|{}|{}|{}",
@@ -51,10 +57,9 @@ impl NowPlaying {
 }
 
 /// Best-effort poll of the current SMTC session (Brave, Spotify, etc.).
-pub fn poll_now_playing() -> Option<NowPlaying> {
-    match poll_now_playing_inner() {
-        Ok(np) if !np.is_empty() => Some(np),
-        Ok(_) => None,
+pub fn poll_now_playing_for(source: Option<&str>) -> Option<NowPlaying> {
+    match poll_now_playing_inner(source) {
+        Ok(np) => Some(np),
         Err(e) => {
             debug!("SMTC poll: {e}");
             None
@@ -78,16 +83,34 @@ fn wait_async<T: RuntimeType + Clone>(op: IAsyncOperation<T>) -> Result<T> {
     bail!("WinRT async timed out");
 }
 
-fn poll_now_playing_inner() -> Result<NowPlaying> {
+fn source_matches(app_id: &str, executable: &str) -> bool {
+    let stem = std::path::Path::new(executable).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let id = app_id.to_lowercase();
+    id == stem || id == format!("{stem}.exe") || id.ends_with(&format!("\\{stem}.exe"))
+        || (stem == "spotify" && id.starts_with("spotifyab.spotifymusic_"))
+        || (stem == "applemusic" && id.starts_with("appleinc.applemusic_"))
+}
+
+fn selected_media_session(mgr: &GlobalSystemMediaTransportControlsSessionManager, source: Option<&str>) -> Result<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+    if let Some(source) = source {
+        let sessions = mgr.GetSessions()?;
+        for index in 0..sessions.Size()? {
+            let session = sessions.GetAt(index)?;
+            if source_matches(&session.SourceAppUserModelId()?.to_string(), source) { return Ok(session); }
+        }
+        bail!("Selected audio app has no identifiable Windows playback controls");
+    }
+    Ok(mgr.GetCurrentSession().context("no current media session")?)
+}
+
+fn poll_now_playing_inner(source: Option<&str>) -> Result<NowPlaying> {
     let mgr = wait_async(
         GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .context("SMTC RequestAsync")?,
     )
     .context("SMTC manager")?;
 
-    let session = mgr
-        .GetCurrentSession()
-        .context("no current media session")?;
+    let session = selected_media_session(&mgr, source)?;
 
     let props = wait_async(
         session
@@ -106,13 +129,22 @@ fn poll_now_playing_inner() -> Result<NowPlaying> {
     let raw = read_thumbnail(&props).ok().flatten();
     let artwork_jpeg = raw.as_deref().and_then(to_cover_jpeg);
 
-    let playing = session
-        .GetPlaybackInfo()
-        .ok()
+    let playback = session.GetPlaybackInfo().ok();
+    let playing = playback.as_ref()
         .and_then(|p| p.PlaybackStatus().ok())
         .is_some_and(|s| {
             s == windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
         });
+
+    let controls = playback.and_then(|info| info.Controls().ok()).map(|controls| {
+        let toggle = controls.IsPlayPauseToggleEnabled().unwrap_or(false);
+        MediaControls {
+            play: toggle || controls.IsPlayEnabled().unwrap_or(false),
+            pause: toggle || controls.IsPauseEnabled().unwrap_or(false),
+            previous: controls.IsPreviousEnabled().unwrap_or(false),
+            next: controls.IsNextEnabled().unwrap_or(false),
+        }
+    }).unwrap_or_default();
 
     Ok(NowPlaying {
         title: title.trim().to_string(),
@@ -120,6 +152,7 @@ fn poll_now_playing_inner() -> Result<NowPlaying> {
         album: album.trim().to_string(),
         artwork_jpeg,
         playing,
+        controls,
     })
 }
 
@@ -219,11 +252,22 @@ pub fn send_media_command(cmd: MediaCommand) -> Result<bool> {
 }
 
 fn send_media_command_smtc(cmd: MediaCommand) -> Result<bool> {
+    send_media_command_to_source(cmd, None)
+}
+
+pub fn send_media_command_for(cmd: MediaCommand, source: Option<&str>) -> Result<bool> {
+    if source.is_some() {
+        // A global media-key fallback could control a different app.
+        send_media_command_to_source(cmd, source)
+    } else { send_media_command(cmd) }
+}
+
+fn send_media_command_to_source(cmd: MediaCommand, source: Option<&str>) -> Result<bool> {
     let mgr = wait_async(
         GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .context("SMTC RequestAsync")?,
     )?;
-    let session = mgr.GetCurrentSession().context("no media session")?;
+    let session = selected_media_session(&mgr, source)?;
     let op = match cmd {
         MediaCommand::Play => session.TryPlayAsync()?,
         MediaCommand::Pause => session.TryPauseAsync()?,
@@ -432,5 +476,17 @@ fn local_ipv4() -> Option<Ipv4Addr> {
     match sock.local_addr().ok()?.ip() {
         std::net::IpAddr::V4(v4) => Some(v4),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+    #[test]
+    fn app_mode_never_matches_a_different_media_source() {
+        assert!(source_matches("Brave.exe", "C:\\Browser\\brave.exe"));
+        assert!(source_matches("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "C:\\Music\\Spotify.exe"));
+        assert!(!source_matches("Brave.exe", "C:\\Music\\Spotify.exe"));
+        assert!(!source_matches("fake-spotify-player", "C:\\Music\\Spotify.exe"));
     }
 }

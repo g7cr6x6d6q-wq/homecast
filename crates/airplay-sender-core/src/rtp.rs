@@ -233,6 +233,16 @@ pub struct RtpStats {
     pub control_pkts_recv: u64,
 }
 
+fn measured_ptp_positions(anchor: (u64, u32), now_ns: u64, lead_ns: u64) -> (u32, u32) {
+    // The realtime PTP receiver renders frame_1 - 11035 at networkTime.
+    // Freeze that line independently of packet send jitter.
+    let elapsed = now_ns as i128 - anchor.0 as i128 - lead_ns as i128;
+    let samples = elapsed * 44_100 / 1_000_000_000;
+    let play_position = anchor.1.wrapping_add(samples as u32);
+    let first = play_position.wrapping_add(11_035);
+    (first, first.wrapping_add(77_175))
+}
+
 /// Lightweight RTP sender used from the real-time thread.
 pub struct RtpSender {
     /// Data socket (audio RTP → HomePod dataPort).
@@ -260,6 +270,8 @@ pub struct RtpSender {
     packets_since_sync: u32,
     /// When set, send PT=87 PTP sync (HomePod AirPlay 2). Otherwise PT=84 NTP.
     ptp_master_clock_id: Option<[u8; 8]>,
+    measured_ptp_clock: Option<crate::buffered_test::ClockHandle>,
+    measured_ptp_anchor: Option<(u64, u32)>,
     /// Ring of recently sent wire packets for PT=85 retransmit.
     packet_history: Vec<Option<Vec<u8>>>,
     /// Classic RAOP (FairPlay/AirServer): Apple-style latency + sync burst.
@@ -270,6 +282,7 @@ pub struct RtpSender {
     classic_sync_primed: bool,
     /// Last full wire packet (for diagnostic dump).
     last_wire: Option<Vec<u8>>,
+    diagnostics: Option<std::sync::Arc<crate::diagnostics::DiagnosticTrace>>,
 }
 
 impl RtpSender {
@@ -316,11 +329,14 @@ impl RtpSender {
             render_delay_ns: 200_000_000,
             packets_since_sync: 0,
             ptp_master_clock_id: None,
+            measured_ptp_clock: None,
+            measured_ptp_anchor: None,
             packet_history,
             classic_raop: false,
             latency_samples: CLASSIC_RAOP_LATENCY_SAMPLES,
             classic_sync_primed: false,
             last_wire: None,
+            diagnostics: crate::diagnostics::DiagnosticTrace::from_env(),
         })
     }
 
@@ -336,6 +352,7 @@ impl RtpSender {
         self.first_packet = true;
         self.first_sync_sent = false;
         self.classic_sync_primed = false;
+        self.measured_ptp_anchor = None;
     }
 
     pub fn set_cipher(&mut self, cipher: AirPlayAudioCipher) {
@@ -428,11 +445,19 @@ impl RtpSender {
 
     pub fn set_render_delay_ms(&mut self, ms: u64) {
         self.render_delay_ns = ms.saturating_mul(1_000_000);
+        if let Some(trace) = &self.diagnostics {
+            trace.record("rtp_config", self.sequence, self.timestamp, [ms, 0, 0, 0]);
+        }
     }
 
     /// Enable PTP-mode sync (PT=87) with HomePod's master clock ID from BMCA.
     pub fn set_ptp_master_clock_id(&mut self, id: [u8; 8]) {
         self.ptp_master_clock_id = Some(id);
+    }
+
+    pub(crate) fn set_measured_ptp_clock(&mut self, clock: crate::buffered_test::ClockHandle) {
+        self.measured_ptp_clock = Some(clock);
+        self.measured_ptp_anchor = None;
     }
 
     /// Send one ALAC frame as an RTP packet (encrypted if a cipher was attached).
@@ -449,7 +474,8 @@ impl RtpSender {
         let sync_every = if self.classic_raop { 25 } else { 125 };
         if self.first_packet || self.packets_since_sync >= sync_every {
             if self.ptp_master_clock_id.is_some() {
-                let _ = self.send_ptp_sync(self.timestamp);
+                if self.measured_ptp_clock.is_some() { self.send_ptp_sync(self.timestamp)?; }
+                else { let _ = self.send_ptp_sync(self.timestamp); }
             } else if self.classic_raop {
                 // After first packet, first_packet is cleared below — use periodic classic sync.
                 if !self.first_packet {
@@ -527,11 +553,19 @@ impl RtpSender {
         self.packet_history[hist_idx] = Some(payload.clone());
         self.last_wire = Some(payload.clone());
 
-        let bytes_sent = if let (Some(sock), Some(target)) = (&self.socket, self.target) {
-            sock.send_to(&payload, target)?
+        let send_started = Instant::now();
+        let send_result = if let (Some(sock), Some(target)) = (&self.socket, self.target) {
+            sock.send_to(&payload, target)
         } else {
-            0
+            Ok(0)
         };
+        if let Some(trace) = &self.diagnostics {
+            trace.record("rtp_send", seq_for_encrypt, ts_for_encrypt, [payload.len() as u64,
+                send_started.elapsed().as_nanos() as u64,
+                send_result.as_ref().is_ok_and(|bytes| *bytes == payload.len()) as u64,
+                send_result.as_ref().err().and_then(|e| e.raw_os_error()).unwrap_or(0) as u64]);
+        }
+        let bytes_sent = send_result?;
 
         if self.stats.packets_sent == 0 {
             let local_data = self
@@ -596,6 +630,10 @@ impl RtpSender {
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) if n >= 4 => {
                     let pt = buf[1] & 0x7f;
+                    if let Some(trace) = &self.diagnostics {
+                        trace.record("control_rx", u16::from_be_bytes([buf[2], buf[3]]), self.timestamp,
+                            [pt as u64, n as u64, self.sequence as u64, 0]);
+                    }
                     self.stats.control_pkts_recv =
                         self.stats.control_pkts_recv.saturating_add(1);
                     // First few control packets of any type — if we never see these,
@@ -629,11 +667,23 @@ impl RtpSender {
                     };
 
                     let count = count.min(64);
+                    if let Some(trace) = &self.diagnostics {
+                        trace.record("rtx_request", first_seq, self.timestamp,
+                            [count as u64, self.sequence as u64,
+                                u16::from_be_bytes([buf[2], buf[3]]) as u64, 0]);
+                    }
                     // If NACK seq is wildly ahead of what we've sent, the receiver is
                     // desynced (bad timeline) — don't spam miss logs for thousands of seqs.
                     let our_seq = self.sequence;
                     let ahead = first_seq.wrapping_sub(our_seq);
-                    if ahead > 4096 && first_seq > our_seq {
+                    // Sequence numbers wrap every ~8.7 minutes. A large modular
+                    // distance (> half the sequence space) means an older packet,
+                    // including 65535 requested just after our sequence wraps to 0.
+                    if ahead > 4096 && ahead < 0x8000 {
+                        if let Some(trace) = &self.diagnostics {
+                            trace.record("rtx_rejected", first_seq, self.timestamp,
+                                [count as u64, our_seq as u64, ahead as u64, 0]);
+                        }
                         if self.stats.control_pkts_recv <= 20 {
                             tracing::warn!(
                                 "PT=85 desync: receiver wants seq={} but we are at seq={} (timeline bug)",
@@ -656,17 +706,31 @@ impl RtpSender {
                         let seq = first_seq.wrapping_add(i);
                         let idx = (seq as usize) % PACKET_HISTORY_SIZE;
                         let Some(ref pkt) = self.packet_history[idx] else {
+                            if let Some(trace) = &self.diagnostics {
+                                trace.record("rtx_miss", seq, self.timestamp, [0, 0, self.sequence as u64, 0]);
+                            }
                             continue;
                         };
-                        if pkt.len() < 4 {
+                        if pkt.len() < 12 {
                             continue;
                         }
                         let stored_seq = u16::from_be_bytes([pkt[2], pkt[3]]);
                         if stored_seq != seq {
+                            if let Some(trace) = &self.diagnostics {
+                                trace.record("rtx_miss", seq, self.timestamp,
+                                    [stored_seq as u64, 1, self.sequence as u64, 0]);
+                            }
                             continue;
                         }
                         // 1) Resend original audio RTP on the data port.
-                        let _ = data_sock.send_to(pkt, target);
+                        let resend_started = Instant::now();
+                        let data_result = data_sock.send_to(pkt, target);
+                        if let Some(trace) = &self.diagnostics {
+                            trace.record("rtx_data", seq, u32::from_be_bytes(pkt[4..8].try_into().unwrap()),
+                                [pkt.len() as u64, resend_started.elapsed().as_nanos() as u64,
+                                    data_result.as_ref().is_ok_and(|bytes| *bytes == pkt.len()) as u64,
+                                    data_result.as_ref().err().and_then(|e| e.raw_os_error()).unwrap_or(0) as u64]);
+                        }
                         // 2) Classic RAOP resend on control path: 4-byte prefix + full RTP
                         //    (shairport-sync: type 0x56, payload starts after 4 bytes).
                         let mut reply = Vec::with_capacity(4 + pkt.len());
@@ -676,7 +740,15 @@ impl RtpSender {
                         reply.push(0x00);
                         reply.extend_from_slice(pkt);
                         let ctrl_dest = self.control_dest.unwrap_or(from);
-                        if sock.send_to(&reply, ctrl_dest).is_ok() {
+                        let resend_started = Instant::now();
+                        let control_result = sock.send_to(&reply, ctrl_dest);
+                        if let Some(trace) = &self.diagnostics {
+                            trace.record("rtx_control", seq, u32::from_be_bytes(pkt[4..8].try_into().unwrap()),
+                                [reply.len() as u64, resend_started.elapsed().as_nanos() as u64,
+                                    control_result.as_ref().is_ok_and(|bytes| *bytes == reply.len()) as u64,
+                                    control_result.as_ref().err().and_then(|e| e.raw_os_error()).unwrap_or(0) as u64]);
+                        }
+                        if control_result.is_ok() {
                             self.stats.retransmits_sent += 1;
                         }
                     }
@@ -686,6 +758,23 @@ impl RtpSender {
                 Err(_) => break,
             }
         }
+    }
+
+    /// Send sync while recording its clock mapping and actual UDP result.
+    fn send_sync_diagnostic(&self, packet: &[u8], dest: SocketAddr) -> std::io::Result<bool> {
+        let Some(sock) = self.control_socket.as_ref().or(self.socket.as_ref()) else { return Ok(false); };
+        let started = Instant::now();
+        let result = sock.send_to(packet, dest);
+        if let Some(trace) = &self.diagnostics {
+            trace.record(if packet[1] & 0x7f == 87 { "rtp_sync_ptp" } else { "rtp_sync_ntp" },
+                u16::from_be_bytes(packet[2..4].try_into().unwrap()),
+                u32::from_be_bytes(packet[4..8].try_into().unwrap()),
+                [u64::from_be_bytes(packet[8..16].try_into().unwrap()),
+                    u32::from_be_bytes(packet[16..20].try_into().unwrap()) as u64,
+                    result.as_ref().is_ok_and(|bytes| *bytes == packet.len()) as u64,
+                    started.elapsed().as_nanos() as u64]);
+        }
+        result.map(|_| true)
     }
 
     /// NTP-mode PT=84 sync (20 bytes) — used when SETUP used timingProtocol=NTP.
@@ -734,13 +823,7 @@ impl RtpSender {
         packet[8..16].copy_from_slice(&ntp.to_be_bytes());
         packet[16..20].copy_from_slice(&rtp_timestamp.to_be_bytes());
 
-        if use_control {
-            self.control_socket.as_ref().unwrap().send_to(&packet, dest)?;
-        } else if let Some(sock) = self.socket.as_ref() {
-            sock.send_to(&packet, dest)?;
-        } else {
-            return Ok(());
-        }
+        if !self.send_sync_diagnostic(&packet, dest)? { return Ok(()); }
         self.stats.sync_packets_sent += 1;
 
         if self.stats.sync_packets_sent <= 3 {
@@ -802,13 +885,7 @@ impl RtpSender {
         packet[8..16].copy_from_slice(&ntp.to_be_bytes());
         packet[16..20].copy_from_slice(&rtp_now.to_be_bytes());
 
-        if use_control {
-            self.control_socket.as_ref().unwrap().send_to(&packet, dest)?;
-        } else if let Some(sock) = self.socket.as_ref() {
-            sock.send_to(&packet, dest)?;
-        } else {
-            return Ok(());
-        }
+        if !self.send_sync_diagnostic(&packet, dest)? { return Ok(()); }
         self.stats.sync_packets_sent += 1;
         if is_first {
             self.first_sync_sent = true;
@@ -842,7 +919,7 @@ impl RtpSender {
     /// [20..28] master PTP clock ID (8 bytes, same order as Announce)
     /// ```
     pub fn send_ptp_sync(&mut self, rtp_timestamp: u32) -> std::io::Result<()> {
-        let clock_id = match self.ptp_master_clock_id {
+        let mut clock_id = match self.ptp_master_clock_id {
             Some(id) => id,
             None => return Ok(()),
         };
@@ -869,12 +946,22 @@ impl RtpSender {
 
         // OwnTone: wall clock is "now" (player clock), NOT now+delay.
         // Latency is expressed only as (pos - 11025) in the earliest-play field.
-        let wall_ns = SystemTime::now()
+        let mut wall_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
 
-        let earliest_rtp = rtp_timestamp.wrapping_sub(11_025);
+        let (sync_rtp, earliest_rtp) = if let Some(clock) = &self.measured_ptp_clock {
+            let (id, now) = clock.time().map_err(|e| std::io::Error::other(e.to_string()))?;
+            clock_id = id;
+            wall_ns = now;
+            let anchor = *self.measured_ptp_anchor.get_or_insert((now, rtp_timestamp));
+            let fields = measured_ptp_positions(anchor, now, self.render_delay_ns);
+            if self.stats.sync_packets_sent == 0 {
+                tracing::info!("REALTIME PTP TEST: frozen anchor RTP={} at clock_ns={} lead_ms={}", anchor.1, anchor.0, self.render_delay_ns / 1_000_000);
+            }
+            fields
+        } else { (rtp_timestamp, rtp_timestamp.wrapping_sub(11_025)) };
 
         let mut packet = [0u8; 28];
         packet[0] = if !self.first_sync_sent {
@@ -886,18 +973,12 @@ impl RtpSender {
         packet[1] = 0xD7;
         packet[2] = 0x00;
         packet[3] = 0x06; // fixed OwnTone / Apple value
-        packet[4..8].copy_from_slice(&rtp_timestamp.to_be_bytes());
+        packet[4..8].copy_from_slice(&sync_rtp.to_be_bytes());
         packet[8..16].copy_from_slice(&wall_ns.to_be_bytes());
         packet[16..20].copy_from_slice(&earliest_rtp.to_be_bytes());
         packet[20..28].copy_from_slice(&clock_id);
 
-        if use_control {
-            self.control_socket.as_ref().unwrap().send_to(&packet, dest)?;
-        } else if let Some(sock) = self.socket.as_ref() {
-            sock.send_to(&packet, dest)?;
-        } else {
-            return Ok(());
-        }
+        if !self.send_sync_diagnostic(&packet, dest)? { return Ok(()); }
         self.stats.sync_packets_sent += 1;
 
         if self.stats.sync_packets_sent <= 3 {
@@ -932,8 +1013,104 @@ impl RtpSender {
         self.timestamp
     }
 
+    pub(crate) fn diagnostic_trace(&self) -> Option<std::sync::Arc<crate::diagnostics::DiagnosticTrace>> {
+        self.diagnostics.clone()
+    }
+
+    pub(crate) fn sequence(&self) -> u16 { self.sequence }
+
     /// Last RTP wire packet bytes (diagnostic dump).
     pub fn last_wire_packet(&self) -> Option<&[u8]> {
         self.last_wire.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    #[test]
+    fn measured_ptp_schedule_keeps_first_sample_due_after_lead_and_wraps() {
+        let initial = u32::MAX - 1000;
+        let anchor = (115_000_000_000_000, initial);
+        for seconds in [0u64, 1, 60, 3600, 100_000] {
+            let now = anchor.0 + 600_000_000 + seconds * 1_000_000_000;
+            let (first, second) = super::measured_ptp_positions(anchor, now, 600_000_000);
+            assert_eq!(first.wrapping_sub(11_035), initial.wrapping_add((seconds * 44_100) as u32));
+            assert_eq!(second.wrapping_sub(first), 77_175);
+        }
+    }
+
+    #[test]
+    fn ptp_wire_uses_measured_receiver_epoch_and_rejects_stale_clock() {
+        use super::*;
+        use std::net::UdpSocket;
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let mut sender = RtpSender::new(Some(peer.local_addr().unwrap())).unwrap();
+        sender.set_ptp_master_clock_id([9; 8]);
+        sender.set_measured_ptp_clock(crate::buffered_test::ClockHandle::simulated_receiver([7; 8], 115_000_000_000_000, 0));
+        sender.set_render_delay_ms(600);
+        sender.send_ptp_sync(0).unwrap();
+        let mut packet = [0u8; 64];
+        assert_eq!(peer.recv(&mut packet).unwrap(), 28);
+        assert_eq!(&packet[20..28], &[7; 8]);
+        let ns = u64::from_be_bytes(packet[8..16].try_into().unwrap());
+        assert!((115_000_000_000_000..115_001_000_000_000).contains(&ns));
+        let first = u32::from_be_bytes(packet[4..8].try_into().unwrap());
+        assert_eq!(first.wrapping_sub(11_035), 0u32.wrapping_sub(26_460));
+        assert_eq!(u32::from_be_bytes(packet[16..20].try_into().unwrap()).wrapping_sub(first), 77_175);
+        sender.set_measured_ptp_clock(crate::buffered_test::ClockHandle::simulated_receiver([7; 8], ns, 3_000_000_000));
+        assert!(sender.send_ptp_sync(352).is_err());
+        assert_eq!(sender.stats().sync_packets_sent, 1);
+    }
+    use super::*;
+    use std::net::UdpSocket;
+
+    #[test]
+    fn trace_matches_wire_sequences_and_retransmit_cache_results() {
+        let data = UdpSocket::bind("127.0.0.1:0").unwrap();
+        data.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let control_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let control = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let control_addr = control.local_addr().unwrap();
+        let path = std::env::temp_dir().join(format!("homecast-rtp-test-{}-{}.csv",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let trace = std::sync::Arc::new(crate::diagnostics::DiagnosticTrace::start(
+            std::fs::File::create(&path).unwrap(), std::time::Duration::from_secs(5)).unwrap());
+        let mut sender = RtpSender::new(Some(data.local_addr().unwrap())).unwrap();
+        sender.diagnostics = Some(trace.clone());
+        sender.set_control_socket(control);
+        sender.set_control_dest(control_peer.local_addr().unwrap());
+        sender.set_timeline(65535, u32::MAX - 351);
+        sender.send_alac_frame(&[1, 2, 3]).unwrap();
+        let mut packet = [0u8; 256];
+        let n = data.recv(&mut packet).unwrap();
+        let original = packet[..n].to_vec();
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 65535);
+        sender.send_alac_frame(&[4, 5, 6]).unwrap();
+        data.recv(&mut packet).unwrap();
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 0);
+        control_peer.send_to(&[0x80, 0xd5, 0, 7, 0xff, 0xff, 0, 1], control_addr).unwrap();
+        control_peer.send_to(&[0x80, 0xd5, 0, 8, 0, 100, 0, 1], control_addr).unwrap();
+        for _ in 0..100 {
+            sender.poll_retransmits();
+            if sender.stats.control_pkts_recv >= 2 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(sender.stats.control_pkts_recv, 2);
+        assert_eq!(sender.stats.retransmits_sent, 1);
+        let n = data.recv(&mut packet).unwrap();
+        assert_eq!(&packet[..n], original.as_slice());
+        drop(sender);
+        drop(trace);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains(",rtp_send,65535,4294966944,"));
+        assert!(contents.contains(",rtp_send,0,0,"));
+        assert!(contents.contains(",rtp_sync_ntp,"));
+        assert!(contents.contains(",rtx_request,65535,"));
+        assert!(contents.contains(",rtx_data,65535,"));
+        assert!(contents.contains(",rtx_control,65535,"));
+        assert!(contents.contains(",rtx_miss,100,"));
+        assert!(contents.contains("dropped_trace_events=0"));
+        std::fs::remove_file(path).unwrap();
     }
 }

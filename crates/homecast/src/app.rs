@@ -1,11 +1,11 @@
 //! HomeCast main window — Apple-adjacent product UI (egui).
 
-use eframe::egui::{self, Color32, TextureHandle, TextureOptions, ViewportCommand};
+use eframe::egui::{self, TextureHandle, TextureOptions, ViewportCommand};
 use egui::{ColorImage, Sense, Vec2};
 
 use crate::backend::{AppStatus, BackendHandle, Command, UiSnapshot};
-use crate::settings::{LatencyProfile, ReceiverMode, Settings, UiMode};
-use crate::theme::{self, ACCENT, DANGER, LABEL, SECONDARY, SUCCESS, WARNING};
+use crate::settings::{LatencyProfile, PlayerLayout, ReceiverMode, Settings, UiMode};
+use crate::theme::{self, ACCENT, LABEL, SECONDARY, SUCCESS};
 use crate::tray::{TrayHandle, TrayMsg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,9 +25,14 @@ pub struct HomeCastApp {
     page: Page,
     /// Cached cover art texture + fingerprint.
     art_tex: Option<TextureHandle>,
+    fallback_tex: Option<TextureHandle>,
+    device_tex: Vec<TextureHandle>,
     art_fp: String,
     capture_list: Vec<airplay_windows_capture::AudioDevice>,
     capture_list_at: Option<std::time::Instant>,
+    audio_apps: Vec<airplay_windows_capture::AudioApplication>,
+    audio_apps_at: Option<std::time::Instant>,
+    audio_apps_error: Option<String>,
 }
 
 impl HomeCastApp {
@@ -42,9 +47,14 @@ impl HomeCastApp {
             teardown_done: false,
             page: Page::Main,
             art_tex: None,
+            fallback_tex: None,
+            device_tex: Vec::new(),
             art_fp: String::new(),
             capture_list: Vec::new(),
             capture_list_at: None,
+            audio_apps: Vec::new(),
+            audio_apps_at: None,
+            audio_apps_error: None,
         }
     }
 
@@ -68,6 +78,22 @@ impl HomeCastApp {
     }
 
     fn sync_art_texture(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
+        if self.fallback_tex.is_none() {
+            if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/default-art.png")) {
+                let rgba = icon.to_rgba8();
+                self.fallback_tex = Some(ctx.load_texture("default_art", ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()), TextureOptions::LINEAR));
+            }
+        }
+        if self.device_tex.is_empty() {
+            for (name, bytes) in [
+                ("device_homepod", include_bytes!("../assets/device-homepod.png").as_slice()),
+                ("device_apple_tv", include_bytes!("../assets/device-apple-tv.png").as_slice()),
+                ("device_speaker", include_bytes!("../assets/device-speaker.png").as_slice()),
+            ] {
+                let rgba = image::load_from_memory(bytes).expect("embedded device picture").to_rgba8();
+                self.device_tex.push(ctx.load_texture(name, ColorImage::from_rgba_unmultiplied([rgba.width() as usize,rgba.height() as usize],rgba.as_raw()),TextureOptions::LINEAR));
+            }
+        }
         let fp = match (&snap.now_playing_title, &snap.now_playing_art) {
             (Some(t), Some(a)) => format!("{}:{}", t, a.len()),
             (Some(t), None) => format!("{t}:0"),
@@ -90,224 +116,221 @@ impl HomeCastApp {
         self.art_tex = None;
     }
 
-    fn status_pill_label(status: AppStatus, reconnecting: bool) -> (&'static str, Color32) {
-        if reconnecting {
-            return ("Reconnecting", WARNING);
-        }
-        match status {
-            AppStatus::Disconnected => ("Ready", SECONDARY),
-            AppStatus::Discovering => ("Searching", WARNING),
-            AppStatus::Connecting => ("Connecting", WARNING),
-            AppStatus::Connected => ("Live", SUCCESS),
-            AppStatus::Error => ("Error", DANGER),
-        }
+    fn uses_split(&self, width: f32) -> bool {
+        self.settings.player_layout == PlayerLayout::Split && width >= 620.0
     }
 
     fn ui_main(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
-        // Content scrolls independently of the always-visible connection footer.
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.ui_main_inner(ui, snap);
+        self.ui_receive(ui, snap);
+        if self.uses_split(ui.available_width()) {
+            let width = ui.available_width();
+            let height = ui.available_height();
+            let player_width = (width - 16.0) * 0.45;
+            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(player_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    if theme::player_with_settings(ui, |ui| {
+                        ui.set_min_width(player_width - 26.0);
+                        ui.set_min_height(height - 34.0);
+                        self.ui_player(ui, snap, false);
+                    }) { self.page = Page::Settings; }
+                });
+                ui.allocate_ui_with_layout(Vec2::new(width - player_width - 16.0, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    let panel_width = ui.available_width();
+                    theme::player_panel().show(ui, |ui| {
+                        ui.set_min_width(panel_width - 26.0);
+                        ui.set_min_height(height - 34.0);
+                        self.ui_speakers(ui, snap, height - 26.0);
+                    });
+                });
             });
+        } else {
+            let width = ui.available_width();
+            if theme::player_with_settings(ui, |ui| {
+                ui.set_min_width(width - 26.0);
+                self.ui_player(ui, snap, true);
+            }) { self.page = Page::Settings; }
+            ui.add_space(12.0);
+            let remaining = ui.available_height();
+            theme::player_panel().show(ui, |ui| {
+                ui.set_min_width(width - 26.0);
+                self.ui_speakers(ui, snap, (remaining - 34.0).max(32.0));
+            });
+        }
     }
 
-    fn ui_main_inner(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+    fn ui_player(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot, compact: bool) {
         let connected = snap.status == AppStatus::Connected;
-        // Slightly smaller art so more of the page fits without scrolling.
-        let art_size = 168.0;
-
-        // ── Hero card ────────────────────────────────────────────────────
-        theme::card().show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let roomy = ui.available_height() >= 500.0;
+        let stacked = !compact || roomy;
+        // The notch reserves its own top-right space, leaving the art centered.
+        ui.add_space(if stacked { 16.0 } else { 24.0 });
+        if stacked {
+            let art_size = if compact {
+                (ui.available_height() - 490.0).clamp(112.0, 208.0)
+            } else { (ui.available_height() - 270.0).clamp(80.0, 256.0).min(ui.available_width() - 40.0) };
+            if !compact { ui.add_space(((ui.available_height() - art_size - 240.0) * 0.5).max(0.0)); }
             ui.vertical_centered(|ui| {
-                // Artwork
-                if let Some(tex) = &self.art_tex {
-                    theme::paint_art_texture(ui, tex, art_size);
-                } else {
-                    theme::paint_art_placeholder(ui, art_size);
-                }
-                ui.add_space(16.0);
-
-                // Title / artist
-                if connected {
-                    let title = snap
-                        .now_playing_title
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("System Audio");
-                    let artist = snap
-                        .now_playing_artist
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("HomeCast");
-                    ui.label(theme::large_title(truncate(title, 48)));
-                    ui.add_space(4.0);
-                    ui.label(theme::callout(truncate(artist, 56)));
-                } else {
-                    ui.label(theme::large_title("Choose a speaker"));
-                    ui.add_space(4.0);
-                    ui.label(theme::callout("System audio → AirPlay"));
-                }
-
-                ui.add_space(10.0);
-
-                // Destination + status pill
-                ui.horizontal(|ui| {
-                    let (pill_text, pill_color) =
-                        Self::status_pill_label(snap.status, snap.reconnecting);
-                    theme::status_pill(ui, pill_text, pill_color);
-                    if let Some(name) = &snap.connected_name {
-                        ui.add_space(8.0);
-                        ui.label(theme::callout(format!("Playing on {name}")));
-                    } else if snap.status == AppStatus::Error && self.settings.developer_mode {
-                        let short = snap.error_detail.lines().next().unwrap_or("Error");
-                        ui.label(theme::caption(truncate(short, 40)));
-                    }
-                });
-
-                // Transport (only when connected)
-                if connected {
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        let gap = (ui.available_width() - 3.0 * 56.0).max(0.0) / 2.0;
-                        ui.add_space(gap);
-                        if theme::icon_circle_button(ui, "⏮", 56.0)
-                            .on_hover_text("Previous")
-                            .clicked()
-                        {
-                            self.backend.send(Command::MediaControl(
-                                crate::media::MediaCommand::Previous,
-                            ));
-                        }
-                        ui.add_space(12.0);
-                        let play_icon = if snap.media_playing { "⏸" } else { "▶" };
-                        if theme::icon_circle_button(ui, play_icon, 56.0)
-                            .on_hover_text(if snap.media_playing {
-                                "Pause"
-                            } else {
-                                "Play"
-                            })
-                            .clicked()
-                        {
-                            self.backend.send(Command::MediaControl(
-                                crate::media::MediaCommand::PlayPause,
-                            ));
-                        }
-                        ui.add_space(12.0);
-                        if theme::icon_circle_button(ui, "⏭", 56.0)
-                            .on_hover_text("Next")
-                            .clicked()
-                        {
-                            self.backend
-                                .send(Command::MediaControl(crate::media::MediaCommand::Next));
-                        }
-                    });
-
-                    ui.add_space(14.0);
-                    // Volume
-                    ui.horizontal(|ui| {
-                        ui.label(theme::body("🔊"));
-                        let mut slider_val = self.settings.volume_db.clamp(-30.0, 0.0);
-                        let resp = ui.add(
-                            egui::Slider::new(&mut slider_val, -30.0..=0.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        );
-                        if resp.changed() {
-                            self.settings.volume_db = slider_val;
-                            self.mark_dirty();
-                            self.backend.send(Command::SetVolumeDb(slider_val));
-                        }
-                        let mut muted = self.settings.muted;
-                        if ui.selectable_label(muted, if muted { "Muted" } else { "Mute" }).clicked()
-                        {
-                            muted = !muted;
-                            self.settings.muted = muted;
-                            self.mark_dirty();
-                            self.backend.send(Command::SetMuted(muted));
-                        }
-                    });
-                }
-
-                // Developer stats
-                if self.settings.developer_mode && connected {
-                    ui.add_space(8.0);
-                    let path = snap
-                        .connect_path
-                        .as_deref()
-                        .unwrap_or("—");
-                    ui.label(theme::caption(format!(
-                        "{:.0} pkt/s · total {} · underruns {} · ctrl_udp {} · delay {} ms",
-                        snap.packets_per_sec,
-                        snap.packets,
-                        snap.underruns,
-                        snap.control_pkts,
-                        snap.render_delay_ms
-                    )));
-                    ui.label(theme::caption(truncate(path, 64)));
-                }
+                self.ui_art(ui, art_size);
+                ui.add_space(8.0);
+                self.ui_track_info(ui, snap, connected);
             });
-        });
-
-        ui.add_space(16.0);
-
-        // ── Receive (R0 speaker) ──────────────────────────────────────────
-        if snap.receive_running || self.settings.receive_enabled {
-            theme::card().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (label, color) = if snap.receive_session_active {
-                        ("Receiving", SUCCESS)
-                    } else if snap.receive_hap_paired {
-                        ("Paired", SUCCESS)
-                    } else if snap.receive_advertising {
-                        ("Advertising", ACCENT)
-                    } else if snap.receive_running {
-                        ("Receiver", WARNING)
-                    } else {
-                        ("Receive off", SECONDARY)
-                    };
-                    theme::status_pill(ui, label, color);
-                    ui.add_space(8.0);
-                    ui.label(theme::body(if snap.receive_name.is_empty() {
-                        self.settings.receive_name.as_str()
-                    } else {
-                        snap.receive_name.as_str()
-                    }));
-                });
-                ui.add_space(4.0);
-                ui.label(theme::caption(format!(
-                    "RAOP :{} · AirPlay :{} · RTP {} · PIN {}",
-                    snap.receive_port,
-                    if snap.receive_airplay_port == 0 {
-                        7000
-                    } else {
-                        snap.receive_airplay_port
-                    },
-                    snap.receive_rtp_packets,
-                    if snap.receive_setup_pin.is_empty() {
-                        "3939"
-                    } else {
-                        snap.receive_setup_pin.as_str()
-                    }
-                )));
-                ui.label(theme::caption(if snap.receive_last_event.is_empty() {
-                    "waiting — other PC: HomeCast → this name · iPhone: Control Center → AirPlay"
-                } else {
-                    snap.receive_last_event.as_str()
-                }));
-                if let Some(c) = &snap.receive_last_client {
-                    ui.label(theme::caption(format!("Client {c}")));
-                }
+        } else {
+            ui.horizontal_top(|ui| {
+                self.ui_art(ui, 64.0);
+                ui.add_space(8.0);
+                ui.vertical(|ui| self.ui_track_info(ui, snap, connected));
             });
-            ui.add_space(16.0);
         }
+        ui.add_space(12.0);
+        let inset = (ui.available_width() - 152.0).max(0.0) * 0.5;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.add_space(inset);
+            for (label, icon, primary, command) in [
+                ("Previous", theme::ControlIcon::Previous, false, crate::media::MediaCommand::Previous),
+                (if snap.media_playing { "Pause" } else { "Play" },
+                    if snap.media_playing { theme::ControlIcon::Pause } else { theme::ControlIcon::Play }, true,
+                    if snap.media_playing { crate::media::MediaCommand::Pause } else { crate::media::MediaCommand::Play }),
+                ("Next", theme::ControlIcon::Next, false, crate::media::MediaCommand::Next),
+            ] {
+                let enabled = media_command_available(snap, command);
+                let response = ui.add_enabled_ui(enabled, |ui| theme::control_button(ui, icon, primary, false, label)).inner;
+                let response = if enabled { response } else {
+                    response.on_disabled_hover_text(if !connected { "Connect a speaker to use playback controls." }
+                        else { "This control isn't available. Use your media app on the PC." })
+                };
+                if response.clicked() { self.backend.send(Command::MediaControl(command)); }
+            }
+        });
+        ui.add_space(8.0);
+        self.ui_volume(ui);
+        if self.settings.developer_mode && connected {
+            ui.add_space(8.0);
+            ui.add(
+                egui::Label::new(theme::caption(format!(
+                    "{:.0} pkt/s · total {} · underruns {} · ctrl_udp {} · delay {} ms",
+                    snap.packets_per_sec,
+                    snap.packets,
+                    snap.underruns,
+                    snap.control_pkts,
+                    snap.render_delay_ms
+                )))
+                .truncate(),
+            )
+            .on_hover_text(snap.connect_path.as_deref().unwrap_or(""));
+        }
+    }
 
+    fn ui_volume(&mut self, ui: &mut egui::Ui) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 32.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (speaker_rect, label) = ui.allocate_exact_size(egui::vec2(24.0,32.0), Sense::hover());
+                theme::paint_volume_speaker(ui.painter(), speaker_rect.center());
+                let label = label.on_hover_text("Volume · Scroll to adjust");
+                ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(48.0);
+                let mut percent = volume_percent(self.settings.volume_db);
+                let before = percent;
+                let slider = theme::volume_slider(ui, &mut percent, ui.spacing().slider_width)
+                    .on_hover_text("Scroll to adjust volume. Hold Shift for finer adjustment.");
+                let mute = theme::mute_button(ui, self.settings.muted);
+                let shown = if self.settings.muted { 0.0 } else { percent };
+                let value = ui.add_sized(
+                    [42.0, 32.0],
+                    egui::Label::new(theme::callout(format!("{shown:.0}%"))).wrap_mode(egui::TextWrapMode::Extend),
+                );
+                let volume_rect = label.rect.union(slider.rect).union(value.rect);
+                let wheel = volume_wheel_delta(ui, volume_rect);
+                percent = (percent + wheel).clamp(0.0, 100.0);
+                if (percent - before).abs() > 0.0001 {
+                    let db = volume_db(percent);
+                    self.settings.volume_db = db;
+                    self.backend.send(Command::SetVolumeDb(db));
+                    if self.settings.muted {
+                        self.settings.muted = false;
+                        self.backend.send(Command::SetMuted(false));
+                    }
+                    self.mark_dirty();
+                }
+                if mute.clicked() {
+                    self.settings.muted = !self.settings.muted;
+                    self.mark_dirty();
+                    self.backend.send(Command::SetMuted(self.settings.muted));
+                }
+        });
+    }
+
+    fn ui_art(&self, ui: &mut egui::Ui, size: f32) {
+        if let Some(tex) = &self.art_tex {
+            theme::paint_art_texture(ui, tex, size);
+        } else if let Some(tex) = &self.fallback_tex {
+            theme::paint_art_texture(ui, tex, size);
+        } else {
+            theme::paint_art_placeholder(ui, size);
+        }
+    }
+
+    fn ui_track_info(&self, ui: &mut egui::Ui, snap: &UiSnapshot, _connected: bool) {
+        let (caption, title, subtitle) = player_copy(snap);
+        if !caption.is_empty() { ui.label(theme::caption(caption)); }
+        theme::track_title(ui, &title);
+        let subtitle = if snap.status == AppStatus::Connected && snap.now_playing_title.is_none() {
+            self.settings.capture_application.as_ref().map(|path| format!("Play audio in {}.", application_name(path))).unwrap_or(subtitle)
+        } else if snap.status == AppStatus::Disconnected && snap.selected.is_some() {
+            self.settings.capture_application.as_ref().map(|path| format!("{} · One app", application_name(path))).unwrap_or_else(|| "System audio from this PC".into())
+        } else { subtitle };
+        if !subtitle.is_empty() {
+            let tooltip = if self.settings.developer_mode && snap.status == AppStatus::Error {
+                format!("{} — {}", snap.error_code.dev_label(), snap.error_detail)
+            } else { subtitle.clone() };
+            ui.add(egui::Label::new(theme::callout(&subtitle)).truncate()).on_hover_text(tooltip);
+        }
+    }
+
+    fn ui_receive(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+        if !snap.receive_running && !self.settings.receive_enabled {
+            return;
+        }
+        let label = if snap.receive_session_active {
+            "Receiving"
+        } else if snap.receive_hap_paired {
+            "Paired"
+        } else if snap.receive_advertising {
+            "Advertising"
+        } else {
+            "Receiver"
+        };
+        let name = if snap.receive_name.is_empty() {
+            &self.settings.receive_name
+        } else {
+            &snap.receive_name
+        };
+        let details = format!(
+            "RAOP :{} · AirPlay :{} · RTP {} · PIN {}\n{}\nClient {}",
+            snap.receive_port,
+            snap.receive_airplay_port,
+            snap.receive_rtp_packets,
+            snap.receive_setup_pin,
+            snap.receive_last_event,
+            snap.receive_last_client.as_deref().unwrap_or("—")
+        );
+        ui.add(egui::Label::new(theme::callout(format!("{label} · {name}"))).truncate())
+            .on_hover_text(details);
+        ui.add_space(8.0);
+    }
+
+    fn ui_speakers(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot, max_height: f32) {
+        let connected = snap.status == AppStatus::Connected;
         // ── Speakers ─────────────────────────────────────────────────────
         ui.horizontal(|ui| {
-            ui.label(theme::title2("Speakers"));
+            ui.label(egui::RichText::new("Speakers").size(16.0).strong().color(LABEL));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::icon_circle_button(ui, "↻", 32.0)
-                    .on_hover_text("Refresh")
+                if ui.add_enabled_ui(snap.status != AppStatus::Discovering, |ui| theme::control_button(ui, theme::ControlIcon::Refresh, false, true, "Refresh speakers")).inner
                     .clicked()
                 {
                     self.backend.send(Command::Discover);
@@ -316,9 +339,12 @@ impl HomeCastApp {
         });
         ui.add_space(8.0);
 
-        theme::card().show(ui, |ui| {
+        egui::Frame::NONE.show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .max_height(180.0)
+                .id_salt("speaker_list")
+                .max_height(max_height.min(ui.available_height()).max(16.0))
+                .min_scrolled_height(16.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if snap.devices.is_empty() {
                         ui.vertical_centered(|ui| {
@@ -329,21 +355,28 @@ impl HomeCastApp {
                                 ui.label(theme::callout("Looking for speakers…"));
                             } else {
                                 ui.label(theme::callout("No speakers found"));
-                                ui.label(theme::caption("Tap refresh to search again"));
+                                ui.label(theme::caption("Turn on your speaker and use the same Wi-Fi as this PC."));
+                                ui.add_space(6.0);
+                                ui.label(theme::caption("For a HomePod or Apple TV, allow AirPlay access in its settings. Guest Wi-Fi or a VPN can hide speakers."));
+                                ui.add_space(10.0);
+                                if theme::player_button(ui, "Search again", 140.0, false).clicked() {
+                                    self.backend.send(Command::Discover);
+                                }
                             }
-                            ui.add_space(20.0);
+                            ui.add_space(12.0);
                         });
                     } else {
-                        let n = snap.devices.len();
                         for (i, dev) in snap.devices.iter().enumerate() {
                             let selected = snap.selected == Some(i);
                             let is_live = connected
                                 && snap.connected_ip.as_deref() == Some(dev.ip_display.as_str())
                                 && snap.connected_port == Some(dev.port);
 
-                            let row_h = 52.0;
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                            let row_h = if ui.available_width() < 400.0 { 64.0 } else { 88.0 };
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_h),
+                                Sense::click(),
+                            );
                             if resp.clicked() {
                                 self.backend.send(Command::Select(i));
                             }
@@ -352,12 +385,12 @@ impl HomeCastApp {
                                 self.backend.send(Command::Connect);
                             }
 
-                            let bg = if selected {
-                                Color32::from_rgba_unmultiplied(10, 132, 255, 40)
+                            let bg = if selected || is_live {
+                                theme::SELECTED
                             } else if resp.hovered() {
-                                theme::FILL
+                                theme::SURFACE_ELEVATED
                             } else {
-                                Color32::TRANSPARENT
+                                theme::SURFACE
                             };
                             ui.painter().rect_filled(
                                 rect,
@@ -365,18 +398,28 @@ impl HomeCastApp {
                                 bg,
                             );
 
-                            // Glyph
-                            let glyph = theme::kind_glyph(&dev.kind_label);
-                            let galley = ui.painter().layout_no_wrap(
-                                glyph.into(),
-                                egui::FontId::proportional(18.0),
-                                if selected { ACCENT } else { SECONDARY },
+                            ui.painter().rect_stroke(
+                                rect,
+                                egui::CornerRadius::same(12),
+                                egui::Stroke::new(
+                                    1.0,
+                                    if selected { ACCENT } else { theme::SEPARATOR },
+                                ),
+                                egui::StrokeKind::Inside,
                             );
-                            ui.painter().galley(
-                                egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y * 0.5),
-                                galley,
-                                if selected { ACCENT } else { SECONDARY },
-                            );
+
+                            let picture_rect = egui::Rect::from_center_size(egui::pos2(rect.left()+30.0,rect.center().y), Vec2::splat(48.0));
+                            let kind = dev.kind_label.to_ascii_lowercase();
+                            let name_key = dev.name.to_ascii_lowercase().replace('_', " ");
+                            let picture = if kind.contains("homepod") { Some(0) }
+                                else if kind.contains("apple") || name_key.contains("apple tv") { Some(1) }
+                                else if kind.contains("tv") || name_key.contains("tv") { None }
+                                else { Some(2) };
+                            if let Some(texture) = picture.and_then(|i| self.device_tex.get(i)) {
+                                egui::Image::new(texture).fit_to_exact_size(picture_rect.size()).paint_at(ui,picture_rect);
+                            } else {
+                                theme::paint_tv_picture(ui.painter(),picture_rect);
+                            }
 
                             // Name
                             let name = if self.settings.developer_mode {
@@ -384,13 +427,23 @@ impl HomeCastApp {
                             } else {
                                 dev.name.clone()
                             };
-                            let name_g = ui.painter().layout_no_wrap(
-                                name,
-                                egui::FontId::proportional(15.0),
-                                LABEL,
+                            let trailing = if is_live { 116.0 } else { 28.0 };
+                            let mut name_job = egui::text::LayoutJob::simple(name, egui::FontId::proportional(15.0), LABEL, (rect.width() - 62.0 - trailing).max(30.0));
+                            name_job.wrap.max_rows = 1;
+                            let name_g = ui.painter().layout_job(name_job);
+                            let text_rect = egui::Rect::from_min_max(
+                                egui::pos2(rect.left() + 62.0, rect.top()),
+                                egui::pos2(rect.right() - trailing, rect.bottom()),
                             );
-                            ui.painter().galley(
-                                egui::pos2(rect.left() + 40.0, rect.center().y - name_g.size().y * 0.5 - 7.0),
+                            let text_painter = ui
+                                .painter()
+                                .with_clip_rect(text_rect.intersect(ui.clip_rect()));
+                            resp.on_hover_text(format!("{} · {}", dev.name, dev.kind_label));
+                            text_painter.galley(
+                                egui::pos2(
+                                    rect.left() + 62.0,
+                                    rect.center().y - name_g.size().y * 0.5 - 7.0,
+                                ),
                                 name_g,
                                 LABEL,
                             );
@@ -402,120 +455,103 @@ impl HomeCastApp {
                                     dev.model.as_deref().unwrap_or("—")
                                 )
                             } else {
-                                dev.kind_label.clone()
+                                format!("{} · AirPlay", dev.kind_label)
                             };
                             let sub_g = ui.painter().layout_no_wrap(
                                 sub,
                                 egui::FontId::proportional(12.0),
                                 SECONDARY,
                             );
-                            ui.painter().galley(
-                                egui::pos2(rect.left() + 40.0, rect.center().y + 4.0),
+                            text_painter.galley(
+                                egui::pos2(rect.left() + 62.0, rect.center().y + 4.0),
                                 sub_g,
                                 SECONDARY,
                             );
 
                             // Trailing
                             if is_live {
-                                let live = ui.painter().layout_no_wrap(
-                                    "Live".into(),
-                                    egui::FontId::proportional(12.0),
-                                    SUCCESS,
-                                );
-                                ui.painter().galley(
-                                    egui::pos2(
-                                        rect.right() - live.size().x - 14.0,
-                                        rect.center().y - live.size().y * 0.5,
-                                    ),
-                                    live,
-                                    SUCCESS,
-                                );
-                            } else if selected {
-                                let chk = ui.painter().layout_no_wrap(
-                                    "✓".into(),
-                                    egui::FontId::proportional(16.0),
-                                    ACCENT,
-                                );
-                                ui.painter().galley(
-                                    egui::pos2(
-                                        rect.right() - chk.size().x - 14.0,
-                                        rect.center().y - chk.size().y * 0.5,
-                                    ),
-                                    chk,
-                                    ACCENT,
-                                );
+                                let badge = egui::Rect::from_center_size(egui::pos2(rect.right() - 65.0, rect.center().y), Vec2::new(86.0, 24.0));
+                                ui.painter().rect_filled(badge, egui::CornerRadius::same(12), theme::BG);
+                                ui.painter().circle_filled(egui::pos2(badge.left()+10.0,badge.center().y),3.0,SUCCESS);
+                                let text = ui.painter().layout_no_wrap("Connected".into(),egui::FontId::proportional(10.5),LABEL);
+                                ui.painter().galley(egui::pos2(badge.left()+18.0,badge.center().y-text.size().y*0.5),text,LABEL);
                             }
-
-                            if i + 1 < n {
-                                let y = rect.bottom();
-                                ui.painter().hline(
-                                    (rect.left() + 40.0)..=rect.right(),
-                                    y,
-                                    egui::Stroke::new(1.0, theme::SEPARATOR),
-                                );
-                            }
+                            theme::paint_chevron(ui.painter(),egui::pos2(rect.right()-16.0,rect.center().y),if selected { LABEL } else { SECONDARY });
                         }
                     }
                 });
         });
+    }
 
+    fn ui_footer(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
+        let line = ui.available_rect_before_wrap();
+        ui.painter().hline(
+            line.x_range(),
+            ui.cursor().top() - theme::MARGIN,
+            egui::Stroke::new(1.0, theme::SEPARATOR),
+        );
+        self.ui_connection_actions(ui, snap);
     }
 
     fn ui_connection_actions(&mut self, ui: &mut egui::Ui, snap: &UiSnapshot) {
         let connected = snap.status == AppStatus::Connected;
-        let selected_is_live = snap.selected.and_then(|i| snap.devices.get(i)).is_some_and(|d| {
-            connected && snap.connected_ip.as_deref() == Some(d.ip_display.as_str())
-                && snap.connected_port == Some(d.port)
-        });
-        let can_connect = snap.selected.is_some()
-            && !matches!(
-                snap.status,
-                AppStatus::Connecting | AppStatus::Discovering
-            )
+        let selected_is_live = snap
+            .selected
+            .and_then(|i| snap.devices.get(i))
+            .is_some_and(|d| {
+                connected
+                    && snap.connected_ip.as_deref() == Some(d.ip_display.as_str())
+                    && snap.connected_port == Some(d.port)
+            });
+        let can_connect = snap.selected.and_then(|index| snap.devices.get(index)).is_some()
+            && !self.settings.capture_application.as_ref().is_some_and(|path| path.is_empty())
+            && !matches!(snap.status, AppStatus::Connecting | AppStatus::Discovering)
             && !selected_is_live;
-
+        let width = ui.available_width();
         if connected && selected_is_live {
-            if theme::secondary_button(ui, "Stop", true).clicked() {
+            if theme::player_button(ui, "Stop casting", width, false).clicked() {
                 self.backend.send(Command::Disconnect);
             }
-        } else if connected && !selected_is_live {
-            let r = theme::primary_button(ui, "Switch", can_connect);
-            if can_connect && r.clicked() {
-                self.backend.send(Command::Connect);
-            }
-            ui.add_space(8.0);
-            if theme::secondary_button(ui, "Stop", true).clicked() {
-                self.backend.send(Command::Disconnect);
-            }
+        } else if connected {
+            ui.horizontal(|ui| {
+                let button_width = (width - ui.spacing().item_spacing.x) * 0.5;
+                if ui
+                    .add_enabled_ui(can_connect, |ui| {
+                        theme::player_button(ui, "Switch", button_width, true)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.backend.send(Command::Connect);
+                }
+                if theme::player_button(ui, "Stop casting", button_width, false).clicked() {
+                    self.backend.send(Command::Disconnect);
+                }
+            });
         } else {
             let label = if snap.status == AppStatus::Connecting {
                 "Connecting…"
             } else {
-                "Connect"
+                if snap.devices.is_empty() { "Find a speaker first" }
+                else if snap.selected.is_none() { "Select a speaker first" }
+                else if self.settings.capture_application.as_ref().is_some_and(|path| path.is_empty()) { "Choose an app in Settings" }
+                else { "Connect to speaker" }
             };
-            let r = theme::primary_button(ui, label, can_connect);
-            if can_connect && r.clicked() {
+            if ui
+                .add_enabled_ui(can_connect, |ui| {
+                    theme::player_button(ui, label, width, true)
+                })
+                .inner
+                .clicked()
+            {
                 self.backend.send(Command::Connect);
-            }
-        }
-
-        if snap.status == AppStatus::Error {
-            ui.add_space(8.0);
-            if self.settings.developer_mode {
-                ui.label(theme::caption(format!(
-                    "{} — {}",
-                    snap.error_code.dev_label(),
-                    truncate(&snap.error_detail, 120)
-                )));
-            } else {
-                ui.label(theme::caption(user_facing_error(&snap.error_detail)));
             }
         }
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            if theme::icon_circle_button(ui, "‹", 32.0).clicked() {
+            if theme::control_button(ui, theme::ControlIcon::Back, false, true, "Back to player").clicked() {
                 self.page = Page::Main;
             }
             ui.add_space(8.0);
@@ -524,9 +560,75 @@ impl HomeCastApp {
         ui.add_space(16.0);
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+            theme::settings_group(ui, "Layout", |ui| {
+                ui.add_space(8.0);
+                let selected = if self.settings.player_layout == PlayerLayout::Compact { 0 } else { 1 };
+                if let Some(index) = theme::segmented(ui, "player_layout", &["Compact player", "Split view"], selected) {
+                    let layout = if index == 0 { PlayerLayout::Compact } else { PlayerLayout::Split };
+                    if layout != self.settings.player_layout {
+                        self.settings.player_layout = layout;
+                        self.mark_dirty();
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(layout.window_size().into()));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.label(theme::caption("Compact player keeps several speakers in view. Split view puts speakers beside the player and adapts when the window is narrow."));
+                ui.add_space(8.0);
+            });
             // Playback
             theme::settings_group(ui, "Capture", |ui| {
                 ui.add_space(8.0);
+                let before_source = self.settings.capture_application.clone();
+                let before_pid = self.settings.capture_application_pid;
+                let source_index = usize::from(before_source.is_some());
+                let supported = airplay_windows_capture::process_capture_supported();
+                if let Some(index) = theme::segmented_available(ui, "audio_source", &["System audio", "One app"], source_index, |i| i == 0 || supported) {
+                    if index == 0 { self.settings.capture_application = None; self.settings.capture_application_pid = None; }
+                    else if supported && before_source.is_none() { self.settings.capture_application = Some(String::new()); }
+                }
+                ui.add_space(10.0);
+                if self.settings.capture_application.is_some() {
+                    ui.label(theme::body("Audio app"));
+                    let stale = self.audio_apps_at.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(4));
+                    if stale {
+                        match airplay_windows_capture::enumerate_audio_applications() {
+                            Ok(apps) => { self.audio_apps = apps; self.audio_apps_error = None; },
+                            Err(error) => { self.audio_apps.clear(); self.audio_apps_error = Some(error.to_string()); },
+                        }
+                        self.audio_apps_at = Some(std::time::Instant::now());
+                    }
+                    let mut selected = self.settings.capture_application.clone().unwrap_or_default();
+                    let available = self.audio_apps.iter().any(|app| app.executable == selected);
+                    let label = if selected.is_empty() { "Choose an app".into() }
+                        else if available { application_name(&selected) }
+                        else { format!("{} · not available", application_name(&selected)) };
+                    egui::ComboBox::from_id_salt("capture_application")
+                        .selected_text(truncate(&label, 38)).width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for app in &self.audio_apps {
+                                let multiple = self.audio_apps.iter().filter(|other| other.executable == app.executable).count() > 1;
+                                let name = if multiple { format!("{} · {}", app.name, app.process_id) } else { app.name.clone() };
+                                let selected_row = selected == app.executable && self.settings.capture_application_pid.is_none_or(|pid| pid == app.process_id);
+                                if ui.selectable_label(selected_row, name).on_hover_text(&app.executable).clicked() {
+                                    selected = app.executable.clone();
+                                    self.settings.capture_application_pid = Some(app.process_id);
+                                }
+                            }
+                        });
+                    self.settings.capture_application = Some(selected);
+                    ui.add_space(6.0);
+                    if self.audio_apps.is_empty() {
+                        ui.label(theme::caption(if self.audio_apps_error.is_some() {
+                            "Couldn't read audio apps. Try refreshing the list."
+                        } else { "Open your music app or browser and play audio briefly so it appears here." }));
+                    } else if !available && !label.starts_with("Choose") {
+                        ui.label(theme::caption("Open this app and refresh, or choose another audio app."));
+                    }
+                    if ui.button("Refresh apps").clicked() { self.audio_apps_at = None; }
+                    ui.add_space(6.0);
+                    ui.label(theme::caption("Only this app's audio is cast. System alerts and other apps stay on the PC. A browser includes all of its tabs."));
+                    ui.label(theme::caption("The app also keeps playing on the PC. Closing it stops capture; HomeCast won't switch to system audio."));
+                } else {
                 ui.label(theme::body("What you hear"));
                 ui.add_space(6.0);
                 let stale = self
@@ -575,11 +677,14 @@ impl HomeCastApp {
                 }
                 ui.add_space(6.0);
                 ui.label(theme::caption(
-                    "Loopback of this output. Switching while connected swaps capture \
-                     without dropping the speaker session. PC speakers still play — that mix \
-                     is what gets sent. Use headphones or turn the amp down if you only want \
-                     the AirPlay speaker.",
+                    "Cast everything playing through this output, including system sounds. Audio also keeps playing on the PC.",
                 ));
+                if !supported { ui.label(theme::caption("One-app capture needs Windows 11 or Windows build 20348 or later.")); }
+                }
+                if self.settings.capture_application != before_source || self.settings.capture_application_pid != before_pid {
+                    self.mark_dirty();
+                    self.backend.send(Command::ApplySettings(self.settings.clone()));
+                }
                 ui.add_space(8.0);
             });
 
@@ -608,7 +713,7 @@ impl HomeCastApp {
                 )));
                 ui.label(theme::caption(
                     "Applies on next Connect when this PC sends to a HomePod or Xbox. \
-                     Incoming AirPlay (phone → this PC) always follows the sender clock \
+                     Incoming AirPlay (phone > this PC) always follows the sender clock \
                      so Apple Music lyrics stay lined up.",
                 ));
                 ui.add_space(12.0);
@@ -679,7 +784,7 @@ impl HomeCastApp {
                 ui.label(theme::caption(
                     "This PC becomes a speaker on the LAN. Another computer running HomeCast \
                      can pick this name and send its system audio here. An iPhone can also \
-                     AirPlay here (Control Center → AirPlay). Pair with PIN 3939 if asked. \
+                     AirPlay here (Control Center > AirPlay). Pair with PIN 3939 if asked. \
                      This copy of HomeCast will not send to itself.",
                 ));
                 ui.add_space(8.0);
@@ -845,32 +950,290 @@ impl HomeCastApp {
     }
 }
 
+// Percentage represents actual gain, rather than a percentage of the dB range.
+/// Consume the wheel only over the volume row, so speaker scrolling stays independent.
+fn volume_wheel_delta(ui: &mut egui::Ui, rect: egui::Rect) -> f32 {
+    if !ui.rect_contains_pointer(rect) { return 0.0; }
+    ui.input_mut(|input| {
+        let mut amount = 0.0;
+        let mut consumed = false;
+        input.events.retain(|event| {
+            if let egui::Event::MouseWheel { unit, delta, modifiers } = event {
+                if delta.y != 0.0 && !modifiers.ctrl && !modifiers.command {
+                    let step = if modifiers.shift { 1.0 } else { 3.0 };
+                    amount += delta.y * match unit {
+                        egui::MouseWheelUnit::Line => step,
+                        egui::MouseWheelUnit::Point => step / 50.0,
+                        egui::MouseWheelUnit::Page => step * 3.0,
+                    };
+                    consumed = true;
+                    return false;
+                }
+            }
+            true
+        });
+        if consumed {
+            input.raw_scroll_delta = egui::Vec2::ZERO;
+            input.smooth_scroll_delta = egui::Vec2::ZERO;
+        }
+        amount
+    })
+}
+
+fn volume_percent(db: f32) -> f32 {
+    if db <= -144.0 {
+        0.0
+    } else {
+        (10.0_f32.powf(db.min(0.0) / 20.0) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+fn volume_db(percent: f32) -> f32 {
+    if percent <= 0.0 {
+        -144.0
+    } else {
+        (20.0 * (percent.min(100.0) / 100.0).log10()).clamp(-144.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn empty_player_gives_a_next_step_and_unsupported_controls_stay_disabled() {
+        let mut snap = UiSnapshot::default();
+        assert_eq!(player_copy(&snap).1, "Your audio, anywhere");
+        snap.status = AppStatus::Discovering;
+        assert_eq!(player_copy(&snap).1, "Finding speakers…");
+        snap.status = AppStatus::Connected;
+        assert_eq!(player_copy(&snap).1, "Ready for audio");
+        assert!(player_copy(&snap).2.contains("any app"));
+        assert!(!media_command_available(&snap, crate::media::MediaCommand::Play));
+        snap.now_playing_title = Some("A paused track".into());
+        snap.media_controls.play = true;
+        assert_eq!(player_copy(&snap).0, "PAUSED");
+        assert!(media_command_available(&snap, crate::media::MediaCommand::Play));
+        assert!(!media_command_available(&snap, crate::media::MediaCommand::Next));
+        snap.status = AppStatus::Disconnected;
+        assert!(!media_command_available(&snap, crate::media::MediaCommand::Play));
+    }
+
+    #[test]
+    fn connection_errors_give_plain_actions_without_leaking_raw_protocol_details() {
+        assert!(user_facing_error("HomePod HAP + skip ANNOUNCE: TCP connect: Failed to connect").contains("isn't responding"));
+        assert!(user_facing_error("401 Unauthorized").contains("Settings > Speaker password"));
+        assert!(user_facing_error("WASAPI capture device unavailable").contains("Audio source"));
+        assert!(!user_facing_error("protocol failure with secret raw value").contains("secret"));
+        assert!(!user_facing_error("HomePod HAP + skip ANNOUNCE — early eof").contains("refused pairing"));
+        assert!(user_facing_error("HomePod HAP + skip ANNOUNCE — Buffered SETPEERS response failed: early eof").contains("playback clock"));
+        assert!(user_facing_error("HomePod HAP + skip ANNOUNCE — HAP pair-setup failed: peer rejected").contains("refused pairing"));
+    }
+
+    #[test]
+    fn wheel_adjusts_only_hovered_volume_and_clamps_at_silence() {
+        for (hover, delta, shift, expected) in [
+            (true, 1.0, false, 53.0),
+            (true, -1.0, false, 47.0),
+            (true, 1.0, true, 51.0),
+            (false, 1.0, false, 50.0),
+            (true, -100.0, false, 0.0),
+            (true, 100.0, false, 100.0),
+        ] {
+            let mut app = HomeCastApp::new(BackendHandle::for_ui_test(), Settings {
+                volume_db: volume_db(50.0), muted: true, ..Settings::default()
+            }, None);
+            let ctx = egui::Context::default();
+            theme::apply_style(&ctx);
+            for frame in 0..2 {
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0))),
+                    events: if frame == 1 { vec![
+                        egui::Event::PointerMoved(egui::pos2(120.0, if hover { 24.0 } else { 80.0 })),
+                        egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, delta), modifiers: egui::Modifiers { shift, ..Default::default() } },
+                    ] } else { vec![] }, ..Default::default()
+                }, |ctx| { egui::CentralPanel::default().show(ctx, |ui| app.ui_volume(ui)); });
+            }
+            assert!((volume_percent(app.settings.volume_db) - expected).abs() < 0.01, "hover={hover} delta={delta} shift={shift}");
+            assert_eq!(app.settings.muted, !hover);
+        }
+    }
+
+    #[test]
+    fn percentage_uses_audio_gain_and_handles_silence() {
+        assert!((volume_percent(-6.0206) - 50.0).abs() < 0.01);
+        assert!((volume_db(50.0) + 6.0206).abs() < 0.01);
+        assert_eq!(volume_percent(-144.0), 0.0);
+        assert_eq!(volume_db(0.0), -144.0);
+        assert_eq!(volume_db(100.0), 0.0);
+    }
+
+    #[test]
+    fn player_and_speaker_viewport_fit_without_page_scrolling() {
+        for (layout, size) in [
+            (PlayerLayout::Compact, [420.0, 840.0]),
+            (PlayerLayout::Compact, [400.0, 720.0]),
+            (PlayerLayout::Compact, [380.0, 560.0]),
+            (PlayerLayout::Split, [900.0, 680.0]),
+            (PlayerLayout::Split, [760.0, 640.0]),
+            (PlayerLayout::Split, [760.0, 560.0]),
+            (PlayerLayout::Split, [380.0, 560.0]),
+        ] {
+            for (receive, status) in [false, true].into_iter().flat_map(|receive| {
+                [AppStatus::Connected, AppStatus::Disconnected, AppStatus::Discovering, AppStatus::Error].into_iter().map(move |status| (receive, status))
+            }) {
+                let settings = Settings {
+                    player_layout: layout,
+                    developer_mode: true,
+                    receive_enabled: receive,
+                    ..Settings::default()
+                };
+                let mut app = HomeCastApp::new(BackendHandle::for_ui_test(), settings, None);
+                let mut snap = UiSnapshot { status: AppStatus::Connected, receive_running: receive, connected_name: Some("Bedroom with a very long speaker name".into()), now_playing_title: Some("A track title that wraps across several lines if it is not constrained to fit the player".into()), ..UiSnapshot::default() };
+                for i in 0..8 {
+                    let device = airplay_sender_core::AirPlayDevice {
+                        name: format!("Speaker {i}"),
+                        host: String::new(),
+                        port: 7000,
+                        addresses: vec![],
+                        model: None,
+                        txt_records: vec![],
+                        service_type: String::new(),
+                    };
+                    snap.devices.push(crate::backend::DeviceRow {
+                        name: device.name.clone(),
+                        host: String::new(),
+                        model: None,
+                        ip_display: String::new(),
+                        kind_label: "HomePod".into(),
+                        path_hint: String::new(),
+                        port: 7000,
+                        device,
+                    });
+                }
+                snap.status = status;
+                if status != AppStatus::Connected {
+                    snap.devices.clear();
+                    snap.error_code = crate::backend::ErrorCode::NoDevices;
+                    snap.now_playing_title = None;
+                }
+                let ctx = egui::Context::default();
+                theme::apply_style(&ctx);
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::from(size),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::bottom("test_footer")
+                            .frame(theme::page_frame())
+                            .show(ctx, |ui| app.ui_footer(ui, &snap));
+                        egui::CentralPanel::default()
+                            .frame(theme::page_frame())
+                            .show(ctx, |ui| {
+                                let allowed = ui.available_rect_before_wrap();
+                                app.ui_main(ui, &snap);
+                                assert!(
+                                    ui.min_rect().bottom() <= allowed.bottom() + 1.0,
+                                    "{layout:?} {size:?} receive={receive} status={status:?}: content {} exceeds {}",
+                                    ui.min_rect().bottom(),
+                                    allowed.bottom()
+                                );
+                                assert!(
+                                    ui.min_rect().right() <= allowed.right() + 1.0,
+                                    "{layout:?} {size:?}: horizontal overflow"
+                                );
+                            });
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn media_command_available(snap: &UiSnapshot, command: crate::media::MediaCommand) -> bool {
+    if snap.status != AppStatus::Connected { return false; }
+    match command {
+        crate::media::MediaCommand::Play => snap.media_controls.play,
+        crate::media::MediaCommand::Pause => snap.media_controls.pause,
+        crate::media::MediaCommand::PlayPause => if snap.media_playing { snap.media_controls.pause } else { snap.media_controls.play },
+        crate::media::MediaCommand::Previous => snap.media_controls.previous,
+        crate::media::MediaCommand::Next => snap.media_controls.next,
+    }
+}
+
+fn player_copy(snap: &UiSnapshot) -> (&'static str, String, String) {
+    match snap.status {
+        AppStatus::Connected => {
+            let title = snap.now_playing_title.as_deref().filter(|title| !title.trim().is_empty());
+            if let Some(title) = title {
+                (if snap.media_playing { "NOW PLAYING" } else { "PAUSED" }, title.into(),
+                 snap.now_playing_artist.clone().filter(|artist| !artist.trim().is_empty()).unwrap_or_else(|| "System audio from this PC".into()))
+            } else {
+                ("", "Ready for audio".into(), "Play audio in any app on this PC.".into())
+            }
+        }
+        AppStatus::Discovering => ("", "Finding speakers…".into(), String::new()),
+        AppStatus::Connecting => ("", if snap.reconnecting { "Reconnecting…" } else { "Connecting…" }.into(),
+            snap.selected.and_then(|i| snap.devices.get(i)).map(|d| d.name.clone()).unwrap_or_default()),
+        AppStatus::Error if snap.error_code != crate::backend::ErrorCode::NoDevices =>
+            ("", if snap.error_code == crate::backend::ErrorCode::Capture { "Audio unavailable" } else { "Couldn't connect" }.into(), user_facing_error(&snap.error_detail)),
+        _ if snap.devices.is_empty() => ("", "Your audio, anywhere".into(), "Find an AirPlay speaker below.".into()),
+        _ if snap.selected.and_then(|index| snap.devices.get(index)).is_some() =>
+            ("", "Ready to cast".into(), "System audio from this PC".into()),
+        _ => ("", "Choose a speaker".into(), "Your audio is ready.".into()),
+    }
+}
+
+fn application_name(path: &str) -> String {
+    if path.is_empty() { return "Choose an app".into(); }
+    let stem = std::path::Path::new(path).file_stem().unwrap_or_default().to_string_lossy();
+    match stem.to_ascii_lowercase().as_str() {
+        "chrome" => "Google Chrome".into(), "msedge" => "Microsoft Edge".into(), "brave" => "Brave".into(),
+        "spotify" => "Spotify".into(), "itunes" => "iTunes".into(), "vlc" => "VLC".into(), _ => stem.into_owned(),
+    }
+}
+
 fn user_facing_error(detail: &str) -> String {
     let d = detail.to_lowercase();
-    if d.contains("password") || d.contains("401") || d.contains("unauthorized") {
-        return "This speaker needs a password. Add it under Settings → Speaker password."
-            .into();
-    }
-    if d.contains("pair") || d.contains("3939") || d.contains("hap") {
-        return "Pairing failed. Home app → Speakers & TV → Anyone on the Same Network \
-                (or set the speaker password in Settings)."
-            .into();
-    }
-    if d.contains("fairplay") || d.contains("fairplay_sap") {
-        return "Xbox / AirServer needs fairplay_sap.exe next to HomeCast.exe.".into();
-    }
-    if d.contains("timeout") || d.contains("timed out") {
-        return "The speaker did not respond. Check Wi‑Fi and try Connect again.".into();
+    if d.contains("choose an audio app") { return "Choose an audio app in Settings > Capture.".into(); }
+    if d.contains("several copies") { return "Choose an app instance in Settings > Capture.".into(); }
+    if d.contains("audio app changed") { return "Choose your audio app again in Settings > Capture.".into(); }
+    if d.contains("audio app is not running") || d.contains("audio app closed") { return "Open your selected audio app, then reconnect.".into(); }
+    if d.contains("one-app capture requires") { return "One-app capture needs a newer version of Windows. Choose System audio in Settings.".into(); }
+    if d.contains("no airplay") || d.contains("no device") {
+        return "No speakers found. Check the speaker's network, then search again.".into();
     }
     if d.contains("cannot send to itself") {
-        return "HomeCast cannot send to this PC. Use another computer or an iPhone.".into();
+        return "Choose a speaker on another device. HomeCast can't cast back to this PC.".into();
     }
-    let first = detail.lines().next().unwrap_or(detail).trim();
-    if first.is_empty() {
-        "Couldn’t connect. Check the speaker and try again.".into()
-    } else {
-        truncate(first, 140)
+    if d.contains("capture") || d.contains("wasapi") || d.contains("loopback") {
+        return "Windows audio capture couldn't start. Check Settings > Audio source, then reconnect.".into();
     }
+    if d.contains("tcp connect") || d.contains("failed to connect") || d.contains("connection lost") || d.contains("timeout") || d.contains("timed out") {
+        return "The speaker isn't responding. Check its network, then try Connect again.".into();
+    }
+    if d.contains("password") || d.contains("401") || d.contains("unauthorized") {
+        return "This speaker needs a password. Add it in Settings > Speaker password.".into();
+    }
+    if d.contains("fairplay") || d.contains("fairplay_sap") {
+        return "AirServer needs its audio helper. Place fairplay_sap.exe next to HomeCast.exe, then retry.".into();
+    }
+    if d.contains("buffered setpeers") || d.contains("buffered anchor") || d.contains("setrateanchorti") || d.contains("ptp delay probes") {
+        return "The speaker couldn't start the playback clock. Reconnect, or use normal playback.".into();
+    }
+    if d.contains("early eof") || d.contains("peer closed") || d.contains("connection reset") || d.contains("broken pipe") {
+        return "The speaker closed the connection during setup. Try Connect again.".into();
+    }
+    if d.contains("pair-setup failed") || d.contains("pair-verify failed") || d.contains("pairing failed")
+        || d.contains("pairing rejected") || d.contains("pair-setup rejected") || d.contains("pair-verify rejected") {
+        return "The speaker refused pairing. Check its AirPlay access settings, then reconnect.".into();
+    }
+    "Couldn't connect. Check that the speaker is available, then try again.".into()
+
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -963,25 +1326,13 @@ impl eframe::App for HomeCastApp {
             egui::TopBottomPanel::bottom("connection_actions")
                 .resizable(false)
                 .frame(theme::page_frame())
-                .show(ctx, |ui| self.ui_connection_actions(ui, &snap));
+                .show(ctx, |ui| self.ui_footer(ui, &snap));
         }
 
         egui::CentralPanel::default()
             .frame(theme::page_frame())
             .show(ctx, |ui| match self.page {
                 Page::Main => {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::title2("HomeCast"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::icon_circle_button(ui, "⚙", 34.0)
-                                .on_hover_text("Settings")
-                                .clicked()
-                            {
-                                self.page = Page::Settings;
-                            }
-                        });
-                    });
-                    ui.add_space(12.0);
                     self.ui_main(ui, &snap);
                 }
                 Page::Settings => self.ui_settings(ui, ctx),

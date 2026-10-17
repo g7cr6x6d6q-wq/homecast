@@ -104,6 +104,7 @@ pub struct UiSnapshot {
     /// JPEG cover art for the UI hero (from SMTC).
     pub now_playing_art: Option<Vec<u8>>,
     pub media_playing: bool,
+    pub media_controls: media::MediaControls,
     /// R0 receiver: advertising as a classic RAOP speaker.
     pub receive_running: bool,
     pub receive_advertising: bool,
@@ -140,6 +141,7 @@ impl Default for UiSnapshot {
             now_playing_artist: None,
             now_playing_art: None,
             media_playing: false,
+            media_controls: media::MediaControls::default(),
             receive_running: false,
             receive_advertising: false,
             receive_name: String::new(),
@@ -189,6 +191,7 @@ struct Worker {
     /// User intentionally connected — allow health-driven reconnect.
     user_wants_connected: bool,
     reconnect_attempts: u32,
+    next_reconnect_at: Option<std::time::Instant>,
     last_packets: u64,
     stall_ticks: u32,
     last_pkt_sample: u64,
@@ -199,6 +202,7 @@ struct Worker {
     now_playing_artist: Option<String>,
     now_playing_art: Option<Vec<u8>>,
     media_playing: bool,
+    media_controls: media::MediaControls,
     media_tick: u32,
     connected_ip: Option<String>,
     connected_port: Option<u16>,
@@ -211,6 +215,8 @@ struct Worker {
     receive_port: u16,
     airplay_password: String,
     capture_device: String,
+    capture_application: Option<String>,
+    capture_application_pid: Option<u32>,
     last_health_wall: Option<std::time::SystemTime>,
     snapshot_tx: Arc<Mutex<UiSnapshot>>,
 }
@@ -261,15 +267,17 @@ impl Worker {
             underruns,
             control_pkts,
             connect_path: self.session.connect_path().map(|s| s.to_string()),
-            render_delay_ms: self.latency.render_delay_ms().max(
-                self.latency.classic_sync_latency_ms() as u64,
-            ),
+            render_delay_ms: self
+                .latency
+                .render_delay_ms()
+                .max(self.latency.classic_sync_latency_ms() as u64),
             packets_per_sec: self.pkt_rate_ema,
             reconnecting: self.status == AppStatus::Connecting && self.reconnect_attempts > 0,
             now_playing_title: self.now_playing_title.clone(),
             now_playing_artist: self.now_playing_artist.clone(),
             now_playing_art: self.now_playing_art.clone(),
             media_playing: self.media_playing,
+            media_controls: self.media_controls,
             receive_running: rs.running,
             receive_advertising: rs.advertising,
             receive_name: if rs.name.is_empty() {
@@ -322,7 +330,12 @@ impl Worker {
     }
 
     async fn start_receiver(&mut self) {
-        if self.receiver.as_ref().map(|r| r.is_running()).unwrap_or(false) {
+        if self
+            .receiver
+            .as_ref()
+            .map(|r| r.is_running())
+            .unwrap_or(false)
+        {
             return;
         }
         let cfg = ReceiverConfig {
@@ -378,17 +391,14 @@ impl Worker {
         match discover_airplay_devices_async(Duration::from_secs(4)).await {
             Ok(list) => {
                 // Prefer previously selected endpoint when re-discovering (multi-device).
-                let prev = self
-                    .selected
-                    .and_then(|i| self.devices.get(i))
-                    .map(|d| {
-                        (
-                            d.device.port,
-                            d.device.best_ip().map(|ip| ip.to_string()),
-                            d.host.clone(),
-                            d.name.clone(),
-                        )
-                    });
+                let prev = self.selected.and_then(|i| self.devices.get(i)).map(|d| {
+                    (
+                        d.device.port,
+                        d.device.best_ip().map(|ip| ip.to_string()),
+                        d.host.clone(),
+                        d.name.clone(),
+                    )
+                });
 
                 self.devices = list.into_iter().map(device_row).collect();
 
@@ -403,14 +413,16 @@ impl Worker {
                         .iter()
                         .position(|d| {
                             d.port == port
-                                && (ip
-                                    .as_ref()
-                                    .is_some_and(|a| d.ip_display == *a)
+                                && (ip.as_ref().is_some_and(|a| d.ip_display == *a)
                                     || d.host == host
                                     || d.name == name)
                         })
                         .or(Some(0));
-                } else if self.selected.map(|i| i >= self.devices.len()).unwrap_or(true) {
+                } else if self
+                    .selected
+                    .map(|i| i >= self.devices.len())
+                    .unwrap_or(true)
+                {
                     self.selected = Some(0);
                 }
 
@@ -441,6 +453,7 @@ impl Worker {
 
         self.user_wants_connected = true;
         self.reconnect_attempts = 0;
+        self.next_reconnect_at = None;
         self.stall_ticks = 0;
         self.last_packets = 0;
         self.status = AppStatus::Connecting;
@@ -464,6 +477,13 @@ impl Worker {
         // Resolve effective profile. AirServer *must* use FairPlay RAOP for audio
         // (HAP+ChaCha connects but is silent). HomePod must use HAP. Compatible
         // keeps the legacy ladder. Never let a forced HomePod mode break Xbox.
+        if let Some(source) = &self.capture_application {
+            if let Err(error) = airplay_windows_capture::applications::validate_application(source, self.capture_application_pid) {
+                self.user_wants_connected = false;
+                self.set_error(ErrorCode::Capture, &format!("Audio source: {error:#}"));
+                return;
+            }
+        }
         let kind = row.device.receiver_kind();
         if row.device.is_this_homecast_instance() {
             self.user_wants_connected = false;
@@ -503,8 +523,8 @@ impl Worker {
             (p, _) => p,
         };
 
-        let needs_fairplay = matches!(kind, ReceiverKind::AirServer)
-            && !matches!(profile, ReceiverProfile::HomePod);
+        let needs_fairplay =
+            matches!(kind, ReceiverKind::AirServer) && !matches!(profile, ReceiverProfile::HomePod);
         if needs_fairplay {
             match find_fairplay_helper() {
                 Some(p) => info!("FairPlay helper: {}", p.display()),
@@ -520,11 +540,7 @@ impl Worker {
             }
         }
 
-        let vol = if self.muted {
-            -144.0
-        } else {
-            self.volume_db
-        };
+        let vol = if self.muted { -144.0 } else { self.volume_db };
         self.session.set_preferred_volume_db(vol);
         self.session
             .set_render_delay_ms(self.latency.render_delay_ms());
@@ -544,7 +560,10 @@ impl Worker {
             Some(pw.to_string())
         });
         if !pw.is_empty() {
-            info!("Using speaker password from Settings ({} chars)", pw.chars().count());
+            info!(
+                "Using speaker password from Settings ({} chars)",
+                pw.chars().count()
+            );
         }
         self.session.set_target_device(row.device.clone());
         self.session.set_send_preamble(true);
@@ -569,6 +588,7 @@ impl Worker {
                 self.connected_ip = Some(row.ip_display.clone());
                 self.connected_port = Some(row.port);
                 self.reconnect_attempts = 0;
+                self.next_reconnect_at = None;
                 self.stall_ticks = 0;
                 self.last_media_fp.clear();
                 self.now_playing_title = None;
@@ -611,12 +631,14 @@ impl Worker {
         let name = self.connected_name.clone();
         self.user_wants_connected = false;
         self.reconnect_attempts = 0;
+        self.next_reconnect_at = None;
         self.stall_ticks = 0;
         self.last_media_fp.clear();
         self.now_playing_title = None;
         self.now_playing_artist = None;
         self.now_playing_art = None;
         self.media_playing = false;
+        self.media_controls = media::MediaControls::default();
         if let Some(dacp) = self.dacp.take() {
             dacp.stop();
         }
@@ -635,6 +657,8 @@ impl Worker {
 
     fn capture_config(&self) -> CaptureConfig {
         let mut cfg = CaptureConfig::default();
+        cfg.process_executable = self.capture_application.clone();
+        cfg.process_id = self.capture_application_pid;
         let name = self.capture_device.trim();
         if !name.is_empty() {
             cfg.preferred_device_name = Some(name.to_string());
@@ -646,6 +670,9 @@ impl Worker {
         if let Some(old) = self.dacp.take() {
             old.stop();
         }
+        // Reverse DACP currently uses global media commands. In app mode only the
+        // explicitly selected SMTC session may be controlled from HomeCast.
+        if self.capture_application.is_some() { return; }
         let Some((active_remote, _dacp_id)) = self.session.remote_control_tokens().await else {
             warn!("No Active-Remote token — Xbox media buttons unavailable");
             return;
@@ -661,14 +688,23 @@ impl Worker {
     /// Poll Windows SMTC and push title/artwork to AirServer when it changes.
     async fn push_now_playing_if_changed(&mut self) {
         // SMTC COM is sync; don't block the async runtime long.
-        let np = match tokio::task::spawn_blocking(media::poll_now_playing).await {
+        let source = self.capture_application.clone();
+        let np = match tokio::task::spawn_blocking(move || media::poll_now_playing_for(source.as_deref())).await {
             Ok(v) => v,
             Err(_) => None,
         };
         let Some(np) = np else {
+            self.media_playing = false;
+            self.media_controls = media::MediaControls::default();
+            self.now_playing_title = None;
+            self.now_playing_artist = None;
+            self.now_playing_art = None;
+            self.last_media_fp.clear();
+            self.publish();
             return;
         };
         self.media_playing = np.playing;
+        self.media_controls = np.controls;
         let fp = np.fingerprint();
         if fp == self.last_media_fp {
             self.publish();
@@ -713,128 +749,155 @@ impl Worker {
             .await;
     }
 
-    /// Periodic health check: detect dead keepalive / stalled RTP and reconnect.
+    /// Detect failed transport before optional metadata work, then retry recovery.
     async fn health_tick(&mut self) {
         let now = std::time::SystemTime::now();
-        let slept = self
+        let resumed = self
             .last_health_wall
             .and_then(|prev| now.duration_since(prev).ok())
-            .is_some_and(|d| d >= Duration::from_secs(8));
+            .is_some_and(|gap| gap >= Duration::from_secs(8));
         self.last_health_wall = Some(now);
-        if slept && self.user_wants_connected {
-            info!("Sleep/resume detected — rediscovering and reconnecting");
-            self.discover().await;
-            if self.selected.is_some() {
-                self.reconnect_attempts = 0;
-                self.connect_selected().await;
-                return;
-            }
-        }
-        // Packet rate EMA for UI (~every 2s).
-        if let Some(live) = self.session.live_sender_stats() {
-            let delta = live.packets_sent.saturating_sub(self.last_pkt_sample);
-            self.last_pkt_sample = live.packets_sent;
-            let inst = delta as f32 / 2.0; // tick is 2s
+        if let Some(stats) = self.session.live_sender_stats() {
+            let delta = stats.packets_sent.saturating_sub(self.last_pkt_sample);
+            self.last_pkt_sample = stats.packets_sent;
+            let rate = delta as f32 / 2.0;
             self.pkt_rate_ema = if self.pkt_rate_ema <= 0.0 {
-                inst
+                rate
             } else {
-                self.pkt_rate_ema * 0.6 + inst * 0.4
+                self.pkt_rate_ema * 0.6 + rate * 0.4
             };
         }
-
-        // Every ~4s while connected: refresh now-playing title/art when SMTC changes.
-        // Do NOT periodically re-SET volume / POST /command — that ran every ~30s and
-        // caused audible dropouts on HomePod (log: SET_PARAMETER volume + 400 on
-        // updateMRNowPlayingInfo on a fixed cadence while underruns stayed 0).
-        if self.status == AppStatus::Connected {
+        if !self.user_wants_connected || !recovery_can_run(self.status, self.reconnect_attempts) {
+            return;
+        }
+        let retrying = self.status == AppStatus::Connecting;
+        let transport_live = self.session.is_transport_live();
+        if !transport_live {
+            if let Some(source) = &self.capture_application {
+                if let Err(error) = airplay_windows_capture::applications::validate_application(source, self.capture_application_pid) {
+                    self.session.stop();
+                    self.user_wants_connected = false;
+                    self.now_playing_title = None;
+                    self.now_playing_artist = None;
+                    self.now_playing_art = None;
+                    self.media_controls = media::MediaControls::default();
+                    self.set_error(ErrorCode::Capture, &format!("Audio source: {error:#}"));
+                    return;
+                }
+            }
+        }
+        let packets = self
+            .session
+            .live_sender_stats()
+            .map(|stats| stats.packets_sent)
+            .unwrap_or(0);
+        if packets == self.last_packets {
+            self.stall_ticks = self.stall_ticks.saturating_add(1);
+        } else {
+            self.stall_ticks = 0;
+            self.last_packets = packets;
+        }
+        let needs_recovery = retrying || !transport_live || self.stall_ticks >= 4 || resumed;
+        if !needs_recovery {
             self.media_tick = self.media_tick.wrapping_add(1);
             if self.media_tick % 2 == 0 {
                 self.push_now_playing_if_changed().await;
             }
             self.publish();
-        }
-
-        if !self.auto_reconnect || !self.user_wants_connected {
             return;
         }
-        if !matches!(self.status, AppStatus::Connected) {
-            return;
+        if !retrying {
+            warn!("Health: session lost: transport_live={transport_live}, packets={packets}, stalled_ticks={}, resumed={resumed}", self.stall_ticks);
         }
-
-        let live = self.session.is_transport_live();
-        let pkts = self
-            .session
-            .live_sender_stats()
-            .map(|s| s.packets_sent)
-            .unwrap_or(0);
-
-        let mut need = false;
-        if !live {
-            warn!("Health: transport not live (keepalive, sender, or audio capture stopped)");
-            need = true;
-        } else if pkts == self.last_packets {
-            self.stall_ticks = self.stall_ticks.saturating_add(1);
-            // ~8s of zero RTP progress while "connected" → sender thread died.
-            if self.stall_ticks >= 4 {
-                warn!("Health: RTP stalled for ~{}s — reconnecting", self.stall_ticks * 2);
-                need = true;
-            }
-        } else {
-            self.stall_ticks = 0;
-            self.last_packets = pkts;
-        }
-
-        if !need {
-            return;
-        }
-
-        const MAX_RECONNECT: u32 = 5;
-        if self.reconnect_attempts >= MAX_RECONNECT {
+        if !self.auto_reconnect {
+            self.session.stop();
             self.user_wants_connected = false;
             self.set_error(
                 ErrorCode::Network,
-                format!(
-                    "Session lost after {MAX_RECONNECT} reconnect attempts. Click Connect to retry."
-                ),
+                "Connection lost. Auto-reconnect is off; click Connect to retry.",
             );
-            toast::show_disconnected(self.connected_name.as_deref().unwrap_or("receiver"));
             return;
         }
+        if self
+            .next_reconnect_at
+            .is_some_and(|deadline| std::time::Instant::now() < deadline)
+        {
+            return;
+        }
+        self.recover_connection().await;
+    }
 
+    async fn recover_connection(&mut self) {
+        const MAX_RECONNECT: u32 = 5;
         self.reconnect_attempts += 1;
         let attempt = self.reconnect_attempts;
-        info!("Auto-reconnect attempt {attempt}/{MAX_RECONNECT}…");
         self.status = AppStatus::Connecting;
         self.publish();
-
-        // Prefer session.reconnect() (last device + capture cfg).
-        match self.session.reconnect().await {
+        warn!("Auto-reconnect attempt {attempt}/{MAX_RECONNECT}: refreshing receiver address");
+        let previous = self.session.current_device().cloned();
+        self.session.stop();
+        if let Some(old) = self.dacp.take() {
+            old.stop();
+        }
+        let Some(previous) = previous else {
+            self.user_wants_connected = false;
+            self.set_error(
+                ErrorCode::Network,
+                "Connection lost without a saved receiver. Choose a speaker and Connect.",
+            );
+            return;
+        };
+        // Refresh mDNS without selecting some other speaker if the original is absent.
+        let mut target = previous.clone();
+        match discover_airplay_devices_async(Duration::from_secs(4)).await {
+            Ok(devices) => {
+                self.devices = devices.into_iter().map(device_row).collect();
+                self.selected = recovery_device_index(&self.devices, &previous);
+                if let Some(index) = self.selected {
+                    target = self.devices[index].device.clone();
+                }
+            }
+            Err(error) => warn!("Recovery discovery failed; retrying previous receiver: {error}"),
+        }
+        match self
+            .session
+            .connect_to_device(&target, self.capture_config())
+            .await
+        {
             Ok(()) => {
-                info!("Auto-reconnect succeeded");
+                info!(
+                    "Auto-reconnect succeeded: {} at {:?}:{}",
+                    target.name,
+                    target.best_ip(),
+                    target.port
+                );
                 self.status = AppStatus::Connected;
+                self.connected_name = Some(target.name.clone());
+                self.connected_ip = target.best_ip().map(|ip| ip.to_string());
+                self.connected_port = Some(target.port);
+                self.reconnect_attempts = 0;
+                self.next_reconnect_at = None;
                 self.stall_ticks = 0;
                 self.last_packets = self
                     .session
                     .live_sender_stats()
-                    .map(|s| s.packets_sent)
+                    .map(|stats| stats.packets_sent)
                     .unwrap_or(0);
                 self.last_pkt_sample = self.last_packets;
+                self.last_media_fp.clear();
                 self.clear_error();
                 self.publish();
+                self.start_dacp_if_possible().await;
             }
-            Err(e) => {
-                warn!("Auto-reconnect failed: {e}");
-                // Backoff before next health tick can try again.
-                tokio::time::sleep(Duration::from_secs(2u64.saturating_mul(attempt as u64))).await;
-                // Stay Connecting so next tick retries, unless maxed (handled above).
-                if self.reconnect_attempts >= MAX_RECONNECT {
+            Err(error) => {
+                warn!("Auto-reconnect attempt {attempt} failed: {error}");
+                if attempt >= MAX_RECONNECT {
                     self.user_wants_connected = false;
-                    self.set_error(
-                        ErrorCode::Network,
-                        format!("Reconnect failed: {e}"),
-                    );
+                    self.set_error(ErrorCode::Network, format!("Connection lost after {MAX_RECONNECT} recovery attempts: {error}. Click Connect to retry."));
                 } else {
-                    // Mark Connected=false so health keeps retrying; status Connecting.
+                    // Do not sleep inside the worker: Stop remains responsive during backoff.
+                    self.next_reconnect_at =
+                        Some(std::time::Instant::now() + Duration::from_secs(2 * attempt as u64));
                     self.status = AppStatus::Connecting;
                     self.publish();
                 }
@@ -846,11 +909,7 @@ impl Worker {
         if !self.session.is_connected() {
             return;
         }
-        let db = if self.muted {
-            -144.0
-        } else {
-            self.volume_db
-        };
+        let db = if self.muted { -144.0 } else { self.volume_db };
         if let Err(e) = self.session.set_volume(db).await {
             warn!("set_volume failed: {e}");
         }
@@ -886,14 +945,16 @@ impl Worker {
                 false
             })
             .or_else(|| {
-                settings.last_device_host.as_ref().and_then(|host| {
-                    self.devices.iter().position(|d| &d.host == host)
-                })
+                settings
+                    .last_device_host
+                    .as_ref()
+                    .and_then(|host| self.devices.iter().position(|d| &d.host == host))
             })
             .or_else(|| {
-                settings.last_device_name.as_ref().and_then(|name| {
-                    self.devices.iter().position(|d| &d.name == name)
-                })
+                settings
+                    .last_device_name
+                    .as_ref()
+                    .and_then(|name| self.devices.iter().position(|d| &d.name == name))
             });
 
         if let Some(idx) = idx {
@@ -903,15 +964,88 @@ impl Worker {
             self.latency = settings.latency_profile;
             info!(
                 "Auto-connect to '{}' (ip={:?} port={:?})",
-                self.devices[idx].name,
-                settings.last_device_ip,
-                settings.last_device_port
+                self.devices[idx].name, settings.last_device_ip, settings.last_device_port
             );
             self.connect_selected().await;
         } else {
             warn!("Auto-connect: last device not found on network");
         }
     }
+}
+
+fn recovery_can_run(status: AppStatus, attempts: u32) -> bool {
+    status == AppStatus::Connected || (status == AppStatus::Connecting && attempts > 0)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn device(name: &str, host: &str, ip: &str) -> AirPlayDevice {
+        AirPlayDevice {
+            name: name.into(),
+            host: host.into(),
+            port: 7000,
+            addresses: vec![ip.parse().unwrap()],
+            model: Some("AudioAccessory5,1".into()),
+            txt_records: vec![],
+            service_type: "_airplay._tcp.local.".into(),
+        }
+    }
+
+    #[test]
+    fn failed_recovery_remains_eligible_for_another_attempt() {
+        assert!(recovery_can_run(AppStatus::Connected, 0));
+        assert!(recovery_can_run(AppStatus::Connecting, 1));
+        assert!(recovery_can_run(AppStatus::Connecting, 4));
+        assert!(!recovery_can_run(AppStatus::Connecting, 0));
+        assert!(!recovery_can_run(AppStatus::Disconnected, 2));
+        assert!(!recovery_can_run(AppStatus::Error, 5));
+    }
+
+    #[test]
+    fn recovery_follows_receiver_identity_when_ip_changes() {
+        let previous = device("Bedroom", "bedroom.local.", "192.168.1.117");
+        let devices = vec![
+            device_row(device("Living Room", "living.local.", "192.168.1.100")),
+            device_row(device("Bedroom", "bedroom.local.", "192.168.1.118")),
+        ];
+        let index = recovery_device_index(&devices, &previous).unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(devices[index].ip_display, "192.168.1.118");
+        assert_eq!(recovery_device_index(&devices[..1], &previous), None);
+    }
+
+    #[test]
+    fn recovery_name_fallback_rejects_ambiguous_rooms() {
+        let previous = device("Bedroom", "", "192.168.1.117");
+        let devices = vec![
+            device_row(device("Bedroom", "one.local.", "192.168.1.118")),
+            device_row(device("Bedroom", "two.local.", "192.168.1.119")),
+        ];
+        assert_eq!(recovery_device_index(&devices[..1], &previous), Some(0));
+        assert_eq!(recovery_device_index(&devices, &previous), None);
+    }
+}
+
+fn recovery_device_index(devices: &[DeviceRow], previous: &AirPlayDevice) -> Option<usize> {
+    devices
+        .iter()
+        .position(|row| {
+            !previous.host.is_empty() && row.host == previous.host && row.port == previous.port
+        })
+        .or_else(|| {
+            let mut matches = devices
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.name == previous.name && row.port == previous.port);
+            let first = matches.next().map(|(index, _)| index);
+            if matches.next().is_none() {
+                first
+            } else {
+                None
+            }
+        })
 }
 
 /// Shared handle the UI polls each frame.
@@ -922,6 +1056,15 @@ pub struct BackendHandle {
 }
 
 impl BackendHandle {
+    #[cfg(test)]
+    pub(crate) fn for_ui_test() -> Self {
+        let (cmd_tx, _) = mpsc::unbounded_channel();
+        Self {
+            cmd_tx,
+            snapshot: Arc::new(Mutex::new(UiSnapshot::default())),
+        }
+    }
+
     pub fn send(&self, cmd: Command) {
         let _ = self.cmd_tx.send(cmd);
     }
@@ -942,10 +1085,7 @@ impl BackendHandle {
 }
 
 /// Spawn the Tokio worker. Call from main after building a multi-thread runtime.
-pub fn spawn_backend(
-    runtime: &tokio::runtime::Handle,
-    initial: Settings,
-) -> BackendHandle {
+pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> BackendHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Command>();
     let snapshot = Arc::new(Mutex::new(UiSnapshot::default()));
     let snapshot_tx = snapshot.clone();
@@ -966,6 +1106,7 @@ pub fn spawn_backend(
             auto_reconnect: initial.auto_reconnect,
             user_wants_connected: false,
             reconnect_attempts: 0,
+            next_reconnect_at: None,
             last_packets: 0,
             stall_ticks: 0,
             last_pkt_sample: 0,
@@ -975,6 +1116,7 @@ pub fn spawn_backend(
             now_playing_artist: None,
             now_playing_art: None,
             media_playing: false,
+            media_controls: media::MediaControls::default(),
             media_tick: 0,
             connected_ip: None,
             connected_port: None,
@@ -985,6 +1127,8 @@ pub fn spawn_backend(
             receive_port: initial.receive_port,
             airplay_password: initial.airplay_password.clone(),
             capture_device: initial.capture_device.clone(),
+            capture_application: initial.capture_application.clone(),
+            capture_application_pid: initial.capture_application_pid,
             last_health_wall: Some(std::time::SystemTime::now()),
             snapshot_tx,
         };
@@ -1036,13 +1180,14 @@ pub fn spawn_backend(
                         Command::MediaControl(cmd) => {
                             // Run on blocking pool (WinRT SMTC).
                             let c = cmd;
+                            let source = worker.capture_application.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                media::send_media_command(c)
+                                media::send_media_command_for(c, source.as_deref())
                             })
                             .await;
                         }
                         Command::SetVolumeDb(db) => {
-                            worker.volume_db = db.clamp(-30.0, 0.0);
+                            worker.volume_db = db.clamp(-144.0, 0.0);
                             worker.session.set_preferred_volume_db(worker.volume_db);
                             worker.apply_volume().await;
                             worker.publish();
@@ -1081,21 +1226,43 @@ pub fn spawn_backend(
                             worker
                                 .session
                                 .set_receiver_profile(worker.receiver_profile);
-                            let capture_changed = worker.capture_device.trim() != s.capture_device.trim();
+                            let capture_changed = worker.capture_device.trim() != s.capture_device.trim()
+                                || worker.capture_application != s.capture_application
+                                || worker.capture_application_pid != s.capture_application_pid;
                             worker.capture_device = s.capture_device.clone();
+                            worker.capture_application = s.capture_application.clone();
+                            worker.capture_application_pid = s.capture_application_pid;
                             if capture_changed && worker.status == AppStatus::Connected {
+                                worker.now_playing_title = None;
+                                worker.now_playing_artist = None;
+                                worker.now_playing_art = None;
+                                worker.media_controls = media::MediaControls::default();
+                                worker.last_media_fp.clear();
+                                if let Some(dacp) = worker.dacp.take() { dacp.stop(); }
                                 match worker.session.restart_capture(worker.capture_config()).await
                                 {
-                                    Ok(()) => info!(
-                                        "Live capture switched to '{}'",
-                                        if worker.capture_device.is_empty() {
-                                            "Windows default"
-                                        } else {
-                                            worker.capture_device.as_str()
-                                        }
-                                    ),
-                                    Err(e) => warn!("Live capture switch failed: {e:#}"),
+                                    Ok(()) => {
+                                        info!("Live capture source switched (one_app={})", worker.capture_application.is_some());
+                                        worker.start_dacp_if_possible().await;
+                                        worker.push_now_playing_if_changed().await;
+                                    },
+                                    Err(e) => {
+                                        warn!("Live capture switch failed: {e:#}");
+                                        // Old capture has stopped. Show the failure instead of claiming
+                                        // the new source is playing, or reverting to the system mix.
+                                        worker.disconnect().await;
+                                        worker.user_wants_connected = false;
+                                        worker.status = AppStatus::Error;
+                                        worker.error_code = ErrorCode::Capture;
+                                        worker.error_detail = format!("Audio source: {e:#}");
+                                    },
                                 }
+                            } else if capture_changed && worker.status == AppStatus::Error && worker.error_code == ErrorCode::Capture {
+                                worker.status = AppStatus::Disconnected;
+                                worker.connected_name = None;
+                                worker.connected_ip = None;
+                                worker.connected_port = None;
+                                worker.clear_error();
                             }
                             worker
                                 .session

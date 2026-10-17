@@ -55,10 +55,11 @@ drop-in “install this instead of VB-CABLE.” The real replacement is the OS A
 - **DRM / protected** content may be omitted from loopback by the audio stack.
 - Loopback is **shared mode only** (Microsoft restriction).
 
-## Optional future: process loopback
+## One-app process loopback
 
-Still driver-free. Capture one process tree or “all apps except our tray app”
-via `ActivateAudioInterfaceAsync` + `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`
+Choose **Settings → Capture → One app** to capture one process tree, driver-free,
+via `ActivateAudioInterfaceAsync` + `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`.
+See the [application capture guide](APPLICATION_AUDIO.md) for selection, scope and verification.
 ([MS sample](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/)).
 
 ## Legacy note

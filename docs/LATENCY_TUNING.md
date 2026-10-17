@@ -39,7 +39,7 @@ CPU is almost never the bottleneck. **Timer precision and thread scheduling are 
 |---------|--------------------|----------------|----------|
 | **Low** | 60 ms | ~0.25 s (11025) | Strong Wi‑Fi / wired, want snappy Xbox |
 | **Normal** | 120 ms | ~0.50 s (22050) | Daily music / video (default) |
-| **Stable** | 280 ms | ~1.0 s (44100) | Dropouts on Low/Normal |
+| **Stable** | 600 ms | ~1.0 s (44100) | Dropouts on Low/Normal |
 
 Applies on the **next Connect**. Live card shows `~pkt/s` and the active delay.
 

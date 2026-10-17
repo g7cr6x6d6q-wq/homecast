@@ -314,6 +314,24 @@ impl AirPlaySession {
         classic_timeline: Option<(u16, u32)>,
         data_bind_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<()> {
+        self.start_local_capture_and_send_transport(capture_cfg, rtp_target, control_target,
+            local_control_socket, render_delay_ms, ptp_master_clock_id, classic_timeline,
+            data_bind_ip, None, None)
+    }
+
+    fn start_local_capture_and_send_transport(
+        &mut self,
+        capture_cfg: CaptureConfig,
+        rtp_target: Option<SocketAddr>,
+        control_target: Option<SocketAddr>,
+        local_control_socket: Option<std::net::UdpSocket>,
+        render_delay_ms: u64,
+        ptp_master_clock_id: Option<[u8; 8]>,
+        classic_timeline: Option<(u16, u32)>,
+        data_bind_ip: Option<std::net::Ipv4Addr>,
+        buffered: Option<crate::buffered_test::TcpAudio>,
+        measured_clock: Option<crate::buffered_test::ClockHandle>,
+    ) -> Result<()> {
         let (cap, consumer) = start_system_capture(capture_cfg.clone())?;
 
         // Capture negotiates format on its own thread (often 48 kHz). Wait until
@@ -369,7 +387,7 @@ impl AirPlaySession {
             tracing::info!("Payload codec: ALAC");
         }
 
-        let sender = WindowsRealTimeSender::spawn(
+        let sender = WindowsRealTimeSender::spawn_transport(
             consumer,
             actual_format,
             rtp_target,
@@ -383,6 +401,8 @@ impl AirPlaySession {
             ptp_master_clock_id,
             classic_timeline,
             data_bind_ip,
+            buffered,
+            measured_clock,
         )?;
 
         self.live_audio = Some(LiveAudioPath {
@@ -406,6 +426,8 @@ impl AirPlaySession {
 
     /// Switch WASAPI loopback device without tearing down RTSP.
     pub async fn restart_capture(&mut self, capture_cfg: CaptureConfig) -> Result<()> {
+        anyhow::ensure!(!crate::buffered_test::enabled() && !crate::buffered_test::realtime_ptp_enabled(),
+            "Reconnect the diagnostic session to change capture; preserve the fixed playback timeline during the test");
         if self.status != ConnectionStatus::Connected {
             self.last_capture_config = Some(capture_cfg);
             return Ok(());
@@ -811,8 +833,25 @@ impl AirPlaySession {
         rtsp.set_use_fairplay_raop(attempt.fairplay_raop);
         rtsp.set_aes_raop_mode(attempt.aes_mode);
         rtsp.set_omit_shk(attempt.omit_shk);
-        rtsp.set_stream_type(attempt.stream_type);
-        rtsp.set_audio_format(attempt.audio_format);
+        if crate::buffered_test::enabled() {
+            rtsp.set_prefer_hap_audio_shk(true);
+            anyhow::ensure!(matches!(device.receiver_kind(), ReceiverKind::HomePod)
+                && attempt.compression_type == 2 && attempt.pair && !attempt.legacy_only
+                && !attempt.classic && !attempt.fairplay_raop && !attempt.aes_raop,
+                "Buffered diagnostic test requires the native paired HomePod ALAC path");
+            rtsp.set_stream_type(103);
+            tracing::info!("BUFFERED TEST enabled: type103/TCP/PTP, 24-bit ALAC preserving captured s16 values; no UDP fallback");
+        } else if crate::buffered_test::realtime_ptp_enabled() {
+            anyhow::ensure!(matches!(device.receiver_kind(), ReceiverKind::HomePod)
+                && attempt.compression_type == 2 && attempt.pair && !attempt.legacy_only
+                && !attempt.classic && !attempt.fairplay_raop && !attempt.aes_raop,
+                "Realtime PTP test requires the native paired HomePod ALAC path");
+            rtsp.set_stream_type(96);
+            tracing::info!("REALTIME PTP TEST enabled: UDP, existing 16-bit ALAC encoder, measured HomePod clock");
+        } else {
+            rtsp.set_stream_type(attempt.stream_type);
+        }
+        rtsp.set_audio_format(if crate::buffered_test::enabled() { 0x80000 } else { attempt.audio_format });
         rtsp.set_compression_type(attempt.compression_type);
         rtsp.set_audio_mode(attempt.audio_mode);
         self.pending_use_pcm = attempt.compression_type == 1;
@@ -978,6 +1017,9 @@ impl AirPlaySession {
             rtsp.best_effort_set_progress(0, 0, 44_100 * 3600).await;
         }
 
+        let measured_clock = if crate::buffered_test::realtime_ptp_enabled() {
+            Some(rtsp.prepare_realtime_ptp_clock().await?)
+        } else { None };
         let ptp_clock = rtsp.ptp_master_clock_id();
         let local_control_sock = rtsp.try_clone_control_socket();
         let classic_timeline = if classic || attempt.aes_raop {
@@ -1001,7 +1043,10 @@ impl AirPlaySession {
         if let Some(ip) = data_bind_ip {
             tracing::info!("Binding RTP data to local IP {ip} (SDP client address)");
         }
-        self.start_local_capture_and_send_full(
+        let buffered = if crate::buffered_test::enabled() {
+            Some(rtsp.start_buffered_test_playback().await?)
+        } else { None };
+        self.start_local_capture_and_send_transport(
             capture_cfg.clone(),
             Some(audio_addr),
             control_addr,
@@ -1010,6 +1055,8 @@ impl AirPlaySession {
             ptp_clock,
             classic_timeline,
             data_bind_ip,
+            buffered,
+            measured_clock,
         )
         .map_err(|e| anyhow::anyhow!("Capture/sender: {e}"))?;
 
@@ -1186,6 +1233,15 @@ impl AirPlaySession {
         album: &str,
         artwork_jpeg: Option<&[u8]>,
     ) {
+        // HomePod rejects all three metadata routes with 400. Keep Windows
+        // metadata in the UI without sending unsupported commands to its audio session.
+        if self
+            .last_device
+            .as_ref()
+            .is_some_and(|device| device.receiver_kind() == ReceiverKind::HomePod)
+        {
+            return;
+        }
         let Some(rtsp_arc) = self.rtsp.clone() else {
             return;
         };

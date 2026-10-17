@@ -64,6 +64,17 @@ impl StreamingResampler {
         self.out_rate
     }
 
+    /// A missing capture interval breaks sample continuity. Start fresh rather
+    /// than interpolating across an old waveform when the endpoint wakes up.
+    pub fn reset(&mut self) {
+        self.leftover.clear();
+        self.phase = 1.0;
+        for filter in &mut self.lpf {
+            filter.z1 = 0.0;
+            filter.z2 = 0.0;
+        }
+    }
+
     /// Append interleaved capture samples; append as many output samples as possible.
     pub fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
         if input.is_empty() {
@@ -212,6 +223,19 @@ impl Biquad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_after_capture_gap_removes_previous_waveform_and_filter_history() {
+        let mut resumed = StreamingResampler::new(48000, 44100, 2, 2);
+        resumed.push(&vec![30000; 960], &mut Vec::new());
+        resumed.reset();
+        let new_audio: Vec<i16> = (0..960).map(|i| if i % 2 == 0 { 1200 } else { -1200 }).collect();
+        let mut actual = Vec::new();
+        resumed.push(&new_audio, &mut actual);
+        let mut expected = Vec::new();
+        StreamingResampler::new(48000, 44100, 2, 2).push(&new_audio, &mut expected);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn downsample_48k_to_441_produces_samples() {

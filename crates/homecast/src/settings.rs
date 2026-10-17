@@ -29,7 +29,7 @@ impl LatencyProfile {
         match self {
             Self::Low => 60,     // aggressive; good Wi‑Fi
             Self::Normal => 120, // daily default
-            Self::Stable => 280, // flaky Wi‑Fi headroom
+            Self::Stable => 600, // tolerate longer network stalls seen on HomePod
         }
     }
 
@@ -56,7 +56,7 @@ impl LatencyProfile {
         match self {
             Self::Low => "Xbox ~0.3–0.6 s · HomePod ~0.2–0.4 s (may glitch on Wi‑Fi)",
             Self::Normal => "Xbox ~0.5–1 s · HomePod ~0.3–0.5 s (recommended)",
-            Self::Stable => "Xbox ~1–1.5 s · HomePod ~0.5–0.8 s (flaky Wi‑Fi)",
+            Self::Stable => "Xbox ~1–1.5 s · HomePod ~0.8–1.1 s (flaky Wi‑Fi)",
         }
     }
 
@@ -71,6 +71,23 @@ pub enum UiMode {
     #[default]
     Window,
     Tray,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerLayout {
+    #[default]
+    Compact,
+    Split,
+}
+
+impl PlayerLayout {
+    pub fn window_size(self) -> [f32; 2] {
+        match self {
+            Self::Compact => [420.0, 840.0],
+            Self::Split => [900.0, 680.0],
+        }
+    }
 }
 
 /// Mirrors `airplay_sender_core::ReceiverProfile` for settings persistence.
@@ -139,6 +156,7 @@ pub struct Settings {
     pub start_with_windows: bool,
     pub developer_mode: bool,
     pub ui_mode: UiMode,
+    pub player_layout: PlayerLayout,
     pub receiver_mode: ReceiverMode,
     /// Advertise as a classic RAOP speaker and accept inbound sessions (R0 receiver).
     pub receive_enabled: bool,
@@ -152,6 +170,11 @@ pub struct Settings {
     /// Loopback capture device name. Empty = Windows default Speakers/Headphones.
     #[serde(default)]
     pub capture_device: String,
+    /// None = system audio; Some(path) = isolated app, Some("") = choose an app.
+    #[serde(default)]
+    pub capture_application: Option<String>,
+    #[serde(skip)]
+    pub capture_application_pid: Option<u32>,
 }
 
 impl Default for Settings {
@@ -169,12 +192,15 @@ impl Default for Settings {
             start_with_windows: false,
             developer_mode: false,
             ui_mode: UiMode::Window,
+            player_layout: PlayerLayout::Compact,
             receiver_mode: ReceiverMode::Auto,
             receive_enabled: false,
             receive_name: default_receive_name(),
             receive_port: 5000,
             airplay_password: String::new(),
             capture_device: String::new(),
+            capture_application: None,
+            capture_application_pid: None,
         }
     }
 }
@@ -194,9 +220,7 @@ impl Settings {
     pub fn config_dir() -> Result<PathBuf> {
         let base = directories::ProjectDirs::from("com", "HomeCast", "HomeCast")
             .map(|d| d.config_dir().to_path_buf())
-            .or_else(|| {
-                std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("HomeCast"))
-            })
+            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("HomeCast")))
             .context("Could not resolve AppData config directory")?;
         Ok(base)
     }
@@ -220,8 +244,7 @@ impl Settings {
 
     pub fn load() -> Self {
         match Self::path().and_then(|p| {
-            let data = fs::read_to_string(&p)
-                .with_context(|| format!("read {}", p.display()))?;
+            let data = fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?;
             serde_json::from_str(&data).context("parse settings.json")
         }) {
             Ok(s) => s,
@@ -247,5 +270,44 @@ impl Settings {
         } else {
             self.volume_db.clamp(-144.0, 0.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_settings_keep_audio_preferences_and_default_to_compact() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"volume_db":-6.0,"auto_connect":false,"last_device_name":"Bedroom"}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.player_layout, PlayerLayout::Compact);
+        assert_eq!(settings.volume_db, -6.0);
+        assert!(!settings.auto_connect);
+        assert_eq!(settings.last_device_name.as_deref(), Some("Bedroom"));
+    }
+
+    #[test]
+    fn split_layout_survives_settings_round_trip() {
+        let settings = Settings {
+            player_layout: PlayerLayout::Split,
+            ..Settings::default()
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.player_layout, PlayerLayout::Split);
+        assert!(restored.player_layout.window_size()[0] > PlayerLayout::Compact.window_size()[0]);
+    }
+
+    #[test]
+    fn app_source_survives_restart_without_reusing_a_stale_process_id() {
+        let settings = Settings { capture_application: Some("C:\\Music\\player.exe".into()), capture_application_pid: Some(123), ..Settings::default() };
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(!saved.contains("capture_application_pid"));
+        let restored: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.capture_application, settings.capture_application);
+        assert_eq!(restored.capture_application_pid, None);
     }
 }

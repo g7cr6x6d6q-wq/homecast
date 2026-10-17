@@ -8,6 +8,10 @@ pub struct CaptureConfig {
     pub format: AudioFormat,
     /// Optional filter to prefer a specific device by name substring (e.g. "VB-Cable")
     pub preferred_device_name: Option<String>,
+    /// Capture only this executable's process tree. Never falls back to system audio.
+    pub process_executable: Option<String>,
+    /// Live picker selection, verified against executable before use (not persisted).
+    pub process_id: Option<u32>,
 }
 
 impl Default for CaptureConfig {
@@ -15,6 +19,8 @@ impl Default for CaptureConfig {
         Self {
             format: AudioFormat::airplay_preferred(),
             preferred_device_name: None,
+            process_executable: None,
+            process_id: None,
         }
     }
 }

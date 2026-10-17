@@ -33,6 +33,7 @@ use windows::Win32::System::Threading::{
 use airplay_windows_capture::AudioFormat;
 
 use crate::resampler::StreamingResampler;
+use crate::codec_diagnostics::CodecTrace;
 use crate::rtp::RtpSender;
 
 /// Target AirPlay parameters (the only ones HomePod reliably accepts well).
@@ -50,6 +51,44 @@ const FRAME_INTERVAL: Duration = Duration::from_nanos(
 #[derive(Default)]
 struct PacketCadence {
     remainder: u64,
+}
+
+/// Soften only the transition out of sustained digital silence. Track stereo
+/// sample frames, rather than packet counts, so the ramp stays exactly 10 ms.
+struct IdleStartSmoother {
+    silent_frames: usize,
+    ramp_remaining: usize,
+}
+
+impl IdleStartSmoother {
+    const IDLE_FRAMES: usize = AIRPLAY_SAMPLE_RATE as usize * 2;
+    const RAMP_FRAMES: usize = AIRPLAY_SAMPLE_RATE as usize / 100;
+
+    fn new() -> Self {
+        Self { silent_frames: Self::IDLE_FRAMES, ramp_remaining: 0 }
+    }
+
+    fn process(&mut self, pcm: &mut [i16]) {
+        for frame in pcm.chunks_exact_mut(AIRPLAY_CHANNELS as usize) {
+            if frame.iter().all(|&sample| sample == 0) {
+                self.silent_frames = (self.silent_frames + 1).min(Self::IDLE_FRAMES);
+            } else {
+                if self.silent_frames == Self::IDLE_FRAMES {
+                    self.ramp_remaining = Self::RAMP_FRAMES;
+                }
+                self.silent_frames = 0;
+            }
+            if self.ramp_remaining > 0 {
+                let progress = (Self::RAMP_FRAMES - self.ramp_remaining + 1) as f64
+                    / Self::RAMP_FRAMES as f64;
+                let gain = 0.5 - 0.5 * (std::f64::consts::PI * progress).cos();
+                for sample in frame {
+                    *sample = (*sample as f64 * gain).round() as i16;
+                }
+                self.ramp_remaining -= 1;
+            }
+        }
+    }
 }
 
 impl PacketCadence {
@@ -100,7 +139,7 @@ impl WindowsRealTimeSender {
     /// `classic_timeline` is FairPlay FLUSH (seq, rtptime) when AES RAOP is used.
     /// `data_bind_ip` binds the RTP data socket to the SDP client IPv4 when set.
     pub fn spawn(
-        mut consumer: Consumer<i16>,
+        consumer: Consumer<i16>,
         capture_format: AudioFormat,
         rtp_target: Option<SocketAddr>,
         control_target: Option<SocketAddr>,
@@ -117,6 +156,39 @@ impl WindowsRealTimeSender {
         classic_timeline: Option<(u16, u32)>,
         data_bind_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<Self> {
+        Self::spawn_transport(consumer, capture_format, rtp_target, control_target,
+            local_control_socket, encryption_key, aes_raop, use_pcm, pcm_big_endian,
+            render_delay_ms, ptp_master_clock_id, classic_timeline, data_bind_ip, None, None)
+    }
+
+    pub(crate) fn spawn_transport(
+        mut consumer: Consumer<i16>,
+        capture_format: AudioFormat,
+        rtp_target: Option<SocketAddr>,
+        control_target: Option<SocketAddr>,
+        local_control_socket: Option<std::net::UdpSocket>,
+        encryption_key: Option<crate::crypto::AirPlaySessionKey>,
+        aes_raop: Option<crate::crypto::RaopAesKey>,
+        use_pcm: bool,
+        pcm_big_endian: bool,
+        render_delay_ms: u64,
+        ptp_master_clock_id: Option<[u8; 8]>,
+        classic_timeline: Option<(u16, u32)>,
+        data_bind_ip: Option<std::net::Ipv4Addr>,
+        prepared_buffered: Option<crate::buffered_test::TcpAudio>,
+        measured_clock: Option<crate::buffered_test::ClockHandle>,
+    ) -> Result<Self> {
+        // Connect on the caller before reporting success; errors cannot become silent UDP fallback.
+        let mut buffered = if let Some(audio) = prepared_buffered {
+            Some(audio)
+        } else if crate::buffered_test::enabled() {
+            anyhow::ensure!(!use_pcm && aes_raop.is_none() && classic_timeline.is_none()
+                && ptp_master_clock_id.is_some(), "Buffered test requires ALAC/ChaCha/PTP");
+            Some(crate::buffered_test::TcpAudio::connect(
+                rtp_target.context("Buffered test needs TCP dataPort")?,
+                encryption_key.context("Buffered test needs SETUP audio key")?,
+            ).context("Buffered TCP connect failed")?)
+        } else { None };
         let (shutdown_tx, shutdown_rx) = mpsc::channel();
 
         let packets = std::sync::Arc::new(AtomicU64::new(0));
@@ -194,15 +266,15 @@ impl WindowsRealTimeSender {
                 }
 
                 // ALAC encoder only when not sending raw LPCM.
-                let alac_output_format = FormatDescription::alac(
+                let alac_output_format = if buffered.is_some() { crate::buffered_test::alac_format() } else { FormatDescription::alac(
                     AIRPLAY_SAMPLE_RATE as f64,
                     AIRPLAY_SAMPLES_PER_FRAME as u32,
                     AIRPLAY_CHANNELS,
-                );
-                let pcm_input_format = FormatDescription::pcm::<i16>(
+                ) };
+                let pcm_input_format = if buffered.is_some() { FormatDescription::pcm_s24be(AIRPLAY_SAMPLE_RATE as f64, AIRPLAY_CHANNELS) } else { FormatDescription::pcm::<i16>(
                     AIRPLAY_SAMPLE_RATE as f64,
                     AIRPLAY_CHANNELS,
-                );
+                ) };
                 let mut encoder = if use_pcm_for_thread {
                     info!(
                         "Payload mode: raw LPCM s16 stereo ({}, no ALAC encode)",
@@ -222,7 +294,9 @@ impl WindowsRealTimeSender {
                     Some(enc)
                 };
 
-                let mut rtp = if let Some(addr) = rtp_target {
+                let codec_trace = encoder.as_ref().and_then(|enc| CodecTrace::from_env(&enc.magic_cookie()));
+
+                let mut rtp = if buffered.is_some() { None } else if let Some(addr) = rtp_target {
                     match RtpSender::new_bound(Some(addr), data_bind_ip_for_thread) {
                         Ok(mut r) => {
                             if let Some(ip) = data_bind_ip_for_thread {
@@ -282,6 +356,7 @@ impl WindowsRealTimeSender {
                             }
                             if let Some(cid) = ptp_master_clock_id {
                                 r.set_ptp_master_clock_id(cid);
+                                if let Some(clock) = measured_clock.clone() { r.set_measured_ptp_clock(clock); }
                                 info!(
                                     "PTP mode: PT=87, SSRC=0, seq=0/ts=0, clock_id={:02x?}",
                                     cid
@@ -296,7 +371,9 @@ impl WindowsRealTimeSender {
                             }
                             // NTP sync schedules playout at wall_clock + render_delay.
                             // Allow aggressive Low profiles (~40–80 ms); clamp only extremes.
-                            let delay = if ptp_master_clock_id.is_some() {
+                            let delay = if measured_clock.is_some() {
+                                render_delay_ms.clamp(40, 800)
+                            } else if ptp_master_clock_id.is_some() {
                                 render_delay_ms.clamp(40, 400)
                             } else {
                                 render_delay_ms.clamp(40, 800)
@@ -341,6 +418,10 @@ impl WindowsRealTimeSender {
                 let mut local_packets = 0u64;
                 let mut local_samples = 0u64;
                 let mut last_stats_log = Instant::now();
+                let diagnostic_trace = buffered.as_ref().and_then(|b| b.trace.clone())
+                    .or_else(|| rtp.as_ref().and_then(|sender| sender.diagnostic_trace()));
+                let mut idle_start = IdleStartSmoother::new();
+                let mut last_capture_data = Instant::now();
 
                 // Absolute deadline scheduling (prevents drift, per JITTER.md).
                 let frame_interval = FRAME_INTERVAL;
@@ -362,13 +443,16 @@ impl WindowsRealTimeSender {
                         if !raw_scratch.is_empty() {
                             rs.push(raw_scratch, frame_buffer);
                         }
+                        !raw_scratch.is_empty()
                     } else {
+                        let before = frame_buffer.len();
                         while frame_buffer.len() < frame_size * 8 {
                             match consumer.pop() {
                                 Ok(sample) => frame_buffer.push(sample),
                                 Err(_) => break,
                             }
                         }
+                        frame_buffer.len() != before
                     }
                 };
 
@@ -399,7 +483,7 @@ impl WindowsRealTimeSender {
                 let mut cadence = PacketCadence::default();
                 let mut next_deadline = Instant::now() + cadence.next_interval();
 
-                loop {
+                'sender: loop {
                     // Check for graceful shutdown.
                     if shutdown_rx.try_recv().is_ok() {
                         info!("Real-time sender received shutdown signal");
@@ -408,13 +492,30 @@ impl WindowsRealTimeSender {
 
                     // Always drain capture so the WASAPI ring does not stall.
                     // When use_known, PCM is discarded — send rate must not wait on capture.
-                    drain_capture(
+                    if consumer.slots() > 0 && last_capture_data.elapsed() >= Duration::from_secs(2) {
+                        // No capture callbacks during idle: do not interpolate new
+                        // audio against the samples/filter history from before the gap.
+                        if let Some(ref mut rs) = resampler { rs.reset(); }
+                        if let (Some(trace), Some(sender)) = (&diagnostic_trace, &rtp) {
+                            trace.record("capture_resume", sender.sequence(), sender.timestamp(),
+                                [last_capture_data.elapsed().as_nanos() as u64, frame_buffer.len() as u64, 0, 0]);
+                        }
+                        debug!("Capture resumed after idle; cleared resampler history");
+                    }
+                    let buffer_before_capture = frame_buffer.len();
+                    let received_capture = drain_capture(
                         &mut consumer,
                         &mut resampler,
                         &mut raw_scratch,
                         &mut frame_buffer,
                         frame_size,
                     );
+                    if let (Some(trace), Some(sender)) = (&diagnostic_trace, &rtp) {
+                        trace.record("capture_read", sender.sequence(), sender.timestamp(),
+                            [frame_buffer.len().saturating_sub(buffer_before_capture) as u64,
+                                consumer.slots() as u64, received_capture as u64, 0]);
+                    }
+                    if received_capture { last_capture_data = Instant::now(); }
 
                     // Bound backlog so latency cannot grow over time.
                     // Keep at most ~64 ms (8 frames) of pending AirPlay audio.
@@ -428,6 +529,10 @@ impl WindowsRealTimeSender {
                         let drop_frames = drop_n / frame_size;
                         if drop_frames > 0 {
                             frame_buffer.drain(..drop_frames * frame_size);
+                            if let (Some(trace), Some(sender)) = (&diagnostic_trace, &rtp) {
+                                trace.record("backlog_drop", sender.sequence(), sender.timestamp(),
+                                    [(drop_frames * frame_size) as u64, frame_buffer.len() as u64, 0, 0]);
+                            }
                             if local_packets % 250 == 0 {
                                 debug!(
                                     "Dropped {} backlog frames to hold latency (buf={})",
@@ -442,8 +547,10 @@ impl WindowsRealTimeSender {
                     // Live path: if the ring is short, pad with silence and still send.
                     // Skipping RTP creates sequence/timestamp gaps → pops and 1–2 s dropouts
                     // on AirServer/HomePod; continuous silence keeps the playout clock filled.
+                    let mut padded_samples = 0;
                     if !use_known && frame_buffer.len() < frame_size {
                         let need = frame_size - frame_buffer.len();
+                        padded_samples = need;
                         frame_buffer.resize(frame_buffer.len() + need, 0);
                         local_underruns += 1;
                         underruns_clone.store(local_underruns, Ordering::Relaxed);
@@ -451,6 +558,9 @@ impl WindowsRealTimeSender {
 
                     let can_send = use_known || frame_buffer.len() >= frame_size;
                     if can_send {
+                        if !use_known {
+                            idle_start.process(&mut frame_buffer[..frame_size]);
+                        }
                         let mut peak: i16 = 0;
                         if frame_buffer.len() >= frame_size {
                             for &s in &frame_buffer[..frame_size] {
@@ -459,6 +569,12 @@ impl WindowsRealTimeSender {
                                     peak = a;
                                 }
                             }
+                        }
+
+                        if let (Some(trace), Some(sender)) = (&diagnostic_trace, &rtp) {
+                            trace.record("audio_buffer", sender.sequence(), sender.timestamp(),
+                                [frame_buffer.len() as u64, consumer.slots() as u64,
+                                    padded_samples as u64, peak as u64]);
                         }
 
                         // Build payload: continuous known-good sine (ALAC or LPCM), live LPCM, or ALAC.
@@ -479,12 +595,13 @@ impl WindowsRealTimeSender {
                             }
                             if let Some(ref mut enc) = encoder {
                                 let mut output = vec![0u8; 4096];
-                                let input_bytes: &[u8] = unsafe {
+                                let packed = buffered.as_ref().map(|_| crate::buffered_test::pack_s24be(&pcm));
+                                let input_bytes: &[u8] = packed.as_deref().unwrap_or_else(|| unsafe {
                                     std::slice::from_raw_parts(
                                         pcm.as_ptr() as *const u8,
                                         pcm.len() * 2,
                                     )
-                                };
+                                });
                                 let written =
                                     enc.encode(&pcm_input_format, input_bytes, &mut output);
                                 if written == 0 {
@@ -494,7 +611,7 @@ impl WindowsRealTimeSender {
                                     output.truncate(written);
                                     // Hard cap: never send >352-sample uncompressed size+slop
                                     // (ffmpeg 4096-sample frames crashed AirServer Xbox).
-                                    if output.len() > 1408 + 128 {
+                                    if output.len() > (if buffered.is_some() { 2112 } else { 1408 }) + 128 {
                                         warn!(
                                             "KNOWN_GOOD ALAC frame too large ({}) — dropping",
                                             output.len()
@@ -547,12 +664,13 @@ impl WindowsRealTimeSender {
                         } else if let Some(ref mut enc) = encoder {
                             let frame = &frame_buffer[..frame_size];
                             let mut output = vec![0u8; 4096];
-                            let input_bytes: &[u8] = unsafe {
+                            let packed = buffered.as_ref().map(|_| crate::buffered_test::pack_s24be(frame));
+                            let input_bytes: &[u8] = packed.as_deref().unwrap_or_else(|| unsafe {
                                 std::slice::from_raw_parts(
                                     frame.as_ptr() as *const u8,
                                     frame.len() * 2,
                                 )
-                            };
+                            });
                             let written =
                                 enc.encode(&pcm_input_format, input_bytes, &mut output);
                             if written == 0 {
@@ -560,12 +678,22 @@ impl WindowsRealTimeSender {
                                 None
                             } else {
                                 output.truncate(written);
+                                if let Some(trace) = &codec_trace {
+                                    let (seq, timestamp) = buffered.as_ref().map(|b| (b.sequence(), b.timestamp))
+                                        .or_else(|| rtp.as_ref().map(|sender| (sender.sequence(), sender.timestamp()))).unwrap_or((0, 0));
+                                    trace.record(seq, timestamp, frame, &output);
+                                }
                                 Some(output)
                             }
                         } else {
                             None
                         };
 
+                        if payload_opt.is_none() {
+                            if let (Some(trace), Some(sender)) = (&diagnostic_trace, &rtp) {
+                                trace.record("encode_empty", sender.sequence(), sender.timestamp(), [0; 4]);
+                            }
+                        }
                         if let Some(payload) = payload_opt {
                             if local_packets < 3 {
                                 let head: String = payload
@@ -600,7 +728,20 @@ impl WindowsRealTimeSender {
                                 );
                             }
 
-                            if let Some(ref mut rtp_sender) = rtp {
+                            if let Some(ref mut b) = buffered {
+                                if let Some(trace) = &diagnostic_trace {
+                                    trace.record("tcp_source_frame", b.sequence(), b.timestamp,
+                                        [peak as u64, payload.len() as u64, frame_buffer.len() as u64, local_underruns]);
+                                }
+                                if let Err(e) = b.send(&payload) {
+                                    tracing::error!("BUFFERED TEST ABORTED: {e}");
+                                    break 'sender;
+                                }
+                            } else if let Some(ref mut rtp_sender) = rtp {
+                                if let Some(trace) = &diagnostic_trace {
+                                    trace.record("encode_ready", rtp_sender.sequence(), rtp_sender.timestamp(),
+                                        [payload.len() as u64, 0, 0, 0]);
+                                }
                                 match rtp_sender.send_alac_frame(&payload) {
                                     Ok(bytes_on_wire) => {
                                         if local_packets < 3 {
@@ -633,7 +774,13 @@ impl WindowsRealTimeSender {
                                             }
                                         }
                                     }
-                                    Err(e) => warn!("UDP send failed: {}", e),
+                                    Err(e) => {
+                                        if measured_clock.is_some() {
+                                            tracing::error!("REALTIME PTP TEST ABORTED: {e}");
+                                            break 'sender;
+                                        }
+                                        warn!("UDP send failed: {}", e);
+                                    }
                                 }
                             }
 
@@ -666,7 +813,8 @@ impl WindowsRealTimeSender {
                                 debug!(
                                     "Sender: {} packets (~{} ms), underruns={}, capture_ring≈{}, pcm_peak={}, ctrl_udp_rx={}",
                                     local_packets,
-                                    (local_samples as f64 / AIRPLAY_SAMPLE_RATE as f64 * 1000.0)
+                                    (local_samples as f64 / AIRPLAY_CHANNELS as f64
+                                        / AIRPLAY_SAMPLE_RATE as f64 * 1000.0)
                                         as u64,
                                     local_underruns,
                                     consumer.slots(),
@@ -692,6 +840,10 @@ impl WindowsRealTimeSender {
                     } else {
                         let behind = now.saturating_duration_since(next_deadline);
                         if behind > frame_interval {
+                            if let (Some(trace), Some(sender)) = (&diagnostic_trace, &rtp) {
+                                trace.record("deadline_reset", sender.sequence(), sender.timestamp(),
+                                    [behind.as_nanos() as u64, frame_buffer.len() as u64, 0, 0]);
+                            }
                             debug!(
                                 "Sender slipped {:?} — resyncing deadline (prevents latency climb)",
                                 behind
@@ -811,6 +963,45 @@ fn apply_realtime_priority() -> Option<HANDLE> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_after_sustained_silence_has_a_stereo_matched_ten_ms_ramp() {
+        let mut smoother = IdleStartSmoother::new();
+        let mut warmup = vec![1000; IdleStartSmoother::RAMP_FRAMES * 2];
+        smoother.process(&mut warmup);
+        let mut silence = vec![0; IdleStartSmoother::IDLE_FRAMES * 2];
+        smoother.process(&mut silence);
+        assert!(silence.iter().all(|&sample| sample == 0));
+        // Exercise a ramp spanning actual 352-sample RTP packet boundaries.
+        let mut resumed = Vec::new();
+        for _ in 0..2 {
+            let mut packet = vec![30000, -30000].repeat(AIRPLAY_SAMPLES_PER_FRAME);
+            smoother.process(&mut packet);
+            resumed.extend(packet);
+        }
+        assert!(resumed[0].abs() <= 1);
+        for pair in resumed.chunks_exact(2) { assert_eq!(pair[0], -pair[1]); }
+        for pair in resumed.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert!(pair[0][0] <= pair[1][0]);
+        }
+        assert_eq!(&resumed[(IdleStartSmoother::RAMP_FRAMES - 1) * 2..IdleStartSmoother::RAMP_FRAMES * 2], &[30000, -30000]);
+        assert!(resumed[IdleStartSmoother::RAMP_FRAMES * 2..].chunks_exact(2).all(|pair| pair == [30000, -30000]));
+    }
+
+    #[test]
+    fn brief_gaps_and_quiet_audio_are_not_faded() {
+        let mut smoother = IdleStartSmoother::new();
+        smoother.process(&mut vec![1000; IdleStartSmoother::RAMP_FRAMES * 2]);
+        smoother.process(&mut vec![0; AIRPLAY_SAMPLE_RATE as usize]); // half a second, stereo
+        let original = vec![1, -1].repeat(IdleStartSmoother::IDLE_FRAMES + 100);
+        let mut quiet = original.clone();
+        smoother.process(&mut quiet);
+        assert_eq!(quiet, original);
+        let mut loud = vec![30000, -30000].repeat(AIRPLAY_SAMPLES_PER_FRAME);
+        let expected = loud.clone();
+        smoother.process(&mut loud);
+        assert_eq!(loud, expected);
+    }
 
     #[test]
     fn packet_clock_stays_within_one_sample_after_an_hour() {

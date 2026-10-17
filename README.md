@@ -49,6 +49,8 @@ iPhone: Control Center → AirPlay → this name. Incoming audio follows the sen
 | Setting | Where |
 |---------|--------|
 | What you hear (capture device) | Settings → Capture — live switch while connected |
+| Cast one application | Settings → Capture → One app — isolates an app and its children; [guide](docs/APPLICATION_AUDIO.md) |
+| Player layout | Settings → Layout — Compact player or Split view; saved across launches |
 | Speaker password | Settings → Speaker password |
 | Latency Low / Normal / Stable | Send to HomePod/Xbox only (next Connect) |
 | Start with Windows / Start Menu shortcut | Settings → General |

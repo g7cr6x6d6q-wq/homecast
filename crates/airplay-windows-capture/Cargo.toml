@@ -9,6 +9,7 @@ description = "Low-latency WASAPI loopback audio capture for Windows (system aud
 [dependencies]
 rtrb.workspace = true
 windows.workspace = true
+windows-core = "0.62"
 anyhow.workspace = true
 tracing.workspace = true
 

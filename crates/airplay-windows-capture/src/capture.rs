@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use windows::core::w;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX,
 };
@@ -33,6 +33,7 @@ use anyhow::{anyhow, Result};
 pub struct AudioCapture {
     config: CaptureConfig,
     selected_device: Option<AudioDevice>,
+    application: Option<crate::applications::AudioApplication>,
 
     // Real capture state
     running: Arc<AtomicBool>,
@@ -54,6 +55,7 @@ impl AudioCapture {
         Self {
             config,
             selected_device: None,
+            application: None,
             running: Arc::new(AtomicBool::new(false)),
             capture_thread: None,
             frames_captured: Arc::new(AtomicU64::new(0)),
@@ -69,6 +71,12 @@ impl AudioCapture {
         Ok(cap)
     }
 
+    pub fn new_with_application(config: CaptureConfig, app: crate::applications::AudioApplication) -> Self {
+        let mut capture = Self::new(config);
+        capture.application = Some(app);
+        capture
+    }
+
     pub fn selected_device(&self) -> Option<&AudioDevice> {
         self.selected_device.as_ref()
     }
@@ -80,18 +88,19 @@ impl AudioCapture {
             return Err(anyhow!("Capture is already running"));
         }
 
-        let device = self
-            .selected_device
-            .as_ref()
-            .ok_or_else(|| anyhow!("No device selected for capture"))?;
+        if self.selected_device.is_none() && self.application.is_none() {
+            return Err(anyhow!("No source selected for capture"));
+        }
 
-        tracing::info!("Starting real WASAPI loopback capture on: {}", device.name);
+        tracing::info!("Starting WASAPI audio capture");
 
         // Raw sample ring (~0.5 s at 48 kHz stereo i16) so resampler never starves.
         let (producer, consumer) =
             crate::ring_buffer::create_audio_sample_ring(48_000);
 
-        let device_id = device.id.clone();
+        let device_id = self.selected_device.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+        let process_id = self.application.as_ref().map(|app| app.process_id);
+        let process_executable = self.application.as_ref().map(|app| app.executable.clone());
         let running = Arc::clone(&self.running);
         let format = self.config.format.clone();
         let frames_captured = Arc::clone(&self.frames_captured);
@@ -99,10 +108,14 @@ impl AudioCapture {
         let actual_format_reporter = Arc::clone(&self.actual_negotiated_format);
 
         running.store(true, Ordering::SeqCst);
+        let (startup_tx, startup_rx) = std::sync::mpsc::channel();
 
         let handle = thread::spawn(move || {
             if let Err(e) = capture_thread_main(
                 device_id,
+                process_id,
+                process_executable,
+                &startup_tx,
                 Arc::clone(&running),
                 producer,
                 format,
@@ -110,12 +123,23 @@ impl AudioCapture {
                 underruns,
                 actual_format_reporter,
             ) {
+                let _ = startup_tx.send(Err(format!("Audio capture failed: {e:#}")));
                 tracing::error!("WASAPI capture thread exited with error: {:?}", e);
             }
             running.store(false, Ordering::SeqCst);
         });
 
         self.capture_thread = Some(handle);
+        match startup_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Ok(())) => {},
+            result => {
+                self.stop();
+                return Err(anyhow!(match result {
+                    Ok(Err(message)) => message,
+                    _ => "Audio capture startup timed out".into(),
+                }));
+            }
+        }
 
         Ok(consumer)
     }
@@ -138,7 +162,8 @@ impl AudioCapture {
         stats.frames_captured = self.frames_captured.load(Ordering::Relaxed);
         stats.underruns = self.underruns.load(Ordering::Relaxed) as u32;
         stats.is_running = self.is_running();
-        stats.current_device = self.selected_device.as_ref().map(|d| d.name.clone());
+        stats.current_device = self.selected_device.as_ref().map(|d| d.name.clone())
+            .or_else(|| self.application.as_ref().map(|app| app.name.clone()));
 
         // Prefer the real format reported by the capture thread (after possible fallback)
         if let Ok(guard) = self.actual_negotiated_format.lock() {
@@ -182,6 +207,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn silent_packets_ignore_nonzero_and_null_buffers_in_every_format() {
+        let ignored_data = [0xffu8; 32];
+        for kind in [MixSampleKind::Pcm16, MixSampleKind::Pcm24, MixSampleKind::Pcm32, MixSampleKind::Float32] {
+            for buffer in [ignored_data.as_ptr(), std::ptr::null()] {
+                let (mut producer, mut consumer) = crate::ring_buffer::create_audio_sample_ring(8);
+                let dropped = unsafe { push_capture_packet(buffer, 8, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32, kind, &mut producer) };
+                assert_eq!(dropped, 0);
+                for _ in 0..8 { assert_eq!(consumer.pop().unwrap(), 0); }
+                assert!(consumer.pop().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn silence_then_audio_preserves_sample_order_and_values() {
+        let (mut producer, mut consumer) = crate::ring_buffer::create_audio_sample_ring(12);
+        let samples = [0.5f32, -0.5, 0.25, -0.25];
+        unsafe {
+            assert_eq!(push_capture_packet(std::ptr::null(), 8, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32, MixSampleKind::Float32, &mut producer), 0);
+            assert_eq!(push_capture_packet(samples.as_ptr().cast(), 4, 0, MixSampleKind::Float32, &mut producer), 0);
+        }
+        for _ in 0..8 { assert_eq!(consumer.pop().unwrap(), 0); }
+        assert_eq!((0..4).map(|_| consumer.pop().unwrap()).collect::<Vec<_>>(), vec![16384, -16384, 8192, -8192]);
+    }
+
+    #[test]
+    fn overflow_drops_whole_packet_without_mixing_left_and_right() {
+        let (mut producer, mut consumer) = crate::ring_buffer::create_audio_sample_ring(6);
+        for sample in [10, -10, 20, -20] { producer.push(sample).unwrap(); }
+        let packet = [100i16, -100, 200, -200];
+        let dropped = unsafe { push_capture_packet(packet.as_ptr().cast(), 4, 0, MixSampleKind::Pcm16, &mut producer) };
+        assert_eq!(dropped, 4);
+        assert_eq!((0..4).map(|_| consumer.pop().unwrap()).collect::<Vec<_>>(), vec![10, -10, 20, -20]);
+        assert!(consumer.pop().is_err());
+    }
+
+    #[test]
     fn finished_capture_is_unhealthy_even_with_stale_running_flag() {
         let mut capture = AudioCapture::new(CaptureConfig::default());
         capture.running.store(true, Ordering::SeqCst);
@@ -203,6 +265,9 @@ mod tests {
 /// The actual capture thread.
 fn capture_thread_main(
     device_id: String,
+    process_id: Option<u32>,
+    process_executable: Option<String>,
+    startup: &std::sync::mpsc::Sender<std::result::Result<(), String>>,
     running: Arc<AtomicBool>,
     mut sample_producer: crate::ring_buffer::AudioSampleProducer,
     _target_format: AudioFormat,
@@ -212,7 +277,12 @@ fn capture_thread_main(
 ) -> Result<()> {
     unsafe {
         // In windows 0.58+, CoInitializeEx returns HRESULT (not a Rust Result)
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        struct ComApartment;
+        impl Drop for ComApartment {
+            fn drop(&mut self) { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
+        }
+        let _apartment = ComApartment;
 
         // ============================================================
         // === CRITICAL FOR LOW LATENCY: MMCSS "Pro Audio" Task     ===
@@ -230,11 +300,21 @@ fn capture_thread_main(
         }
 
         // === Rest of the capture setup ===
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-
-        let device: IMMDevice = enumerator.GetDevice(&windows::core::HSTRING::from(&device_id))?;
-        let audio_client: IAudioClient = device.Activate::<IAudioClient>(CLSCTX_ALL, None)?;
+        let process_handle = if let Some(pid) = process_id {
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+            Some(crate::applications::OwnedHandle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid)?))
+        } else { None };
+        if let (Some(process), Some(executable)) = (&process_handle, &process_executable) {
+            crate::applications::verify_process_executable(process.0, executable)?;
+        }
+        let audio_client: IAudioClient = if let Some(pid) = process_id {
+            tracing::info!("Starting isolated audio capture for process tree {pid}");
+            crate::applications::activate_process(pid)?
+        } else {
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device: IMMDevice = enumerator.GetDevice(&windows::core::HSTRING::from(&device_id))?;
+            device.Activate::<IAudioClient>(CLSCTX_ALL, None)?
+        };
 
         // ============================================================
         // === FORMAT NEGOTIATION: Force 44.1 kHz when possible     ===
@@ -242,8 +322,9 @@ fn capture_thread_main(
         // in loopback mode even if IsFormatSupported says yes.
         // ============================================================
         let preferred = airplay_preferred_wave_format();
-        let stream_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-        let buffer_duration = 10_000_000; // 10 ms (lower capture lag)
+        let stream_flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | if process_id.is_some() { windows::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM } else { 0 };
+        let buffer_duration = if process_id.is_some() { 0 } else { 10_000_000 };
 
         // What we *deliver* to the ring (always i16).
         let delivery_format;
@@ -267,6 +348,9 @@ fn capture_thread_main(
             source_kind = MixSampleKind::Pcm16;
             *actual_format_reporter.lock().unwrap() = Some(delivery_format);
         } else {
+            if process_id.is_some() {
+                return Err(anyhow!("Could not initialize one-app audio capture: {:?}", init_result.err()));
+            }
             // Fallback: use the device's actual mix format (most reliable for loopback).
             // On modern Windows this is almost always 48 kHz IEEE float32 stereo.
             let mix_ptr = audio_client.GetMixFormat()?;
@@ -302,6 +386,7 @@ fn capture_thread_main(
                     mix_ch,
                     source_kind.as_str()
                 );
+                windows::Win32::System::Com::CoTaskMemFree(Some(mix_ptr.cast()));
             } else {
                 if !mix_ptr.is_null() {
                     windows::Win32::System::Com::CoTaskMemFree(Some(mix_ptr as *const _));
@@ -322,101 +407,50 @@ fn capture_thread_main(
 
         let capture_client: IAudioCaptureClient = audio_client.GetService()?;
         let event_handle = CreateEventW(None, false, false, None)?;
+        let _event_guard = crate::applications::OwnedHandle(event_handle);
         audio_client.SetEventHandle(event_handle)?;
         audio_client.Start()?;
+        let _ = startup.send(Ok(()));
 
         tracing::info!("WASAPI loopback capture thread started successfully (with MMCSS)");
 
         while running.load(Ordering::SeqCst) {
+            if process_handle.as_ref().is_some_and(|process| WaitForSingleObject(process.0, 0) == WAIT_OBJECT_0) {
+                let _ = audio_client.Stop();
+                return Err(anyhow!("Selected audio app closed. Open it, then reconnect."));
+            }
             let wait_result = WaitForSingleObject(event_handle, 100);
 
             if wait_result != WAIT_OBJECT_0 {
                 continue;
             }
 
-            let mut buffer: *mut u8 = std::ptr::null_mut();
-            let mut frames_available: u32 = 0;
-            let mut flags: u32 = 0;
+            while running.load(Ordering::SeqCst) && capture_client.GetNextPacketSize()? > 0 {
+                let mut buffer: *mut u8 = std::ptr::null_mut();
+                let mut frames_available: u32 = 0;
+                let mut flags: u32 = 0;
 
-            capture_client.GetBuffer(
-                &mut buffer,
-                &mut frames_available,
-                &mut flags,
-                None,
-                None,
-            )?;
+                capture_client.GetBuffer(
+                    &mut buffer,
+                    &mut frames_available,
+                    &mut flags,
+                    None,
+                    None,
+                )?;
 
-            if frames_available > 0 && !buffer.is_null() {
-                let channels = delivery_format.channels as usize;
-                let sample_count = frames_available as usize * channels;
+                if frames_available == 0 { break; }
 
-                let mut dropped = 0u64;
-
-                // Convert WASAPI mix samples → i16 for the ring. Getting this wrong
-                // (e.g. reading float32 as i16) produces loud unrecognizable garble.
-                match source_kind {
-                    MixSampleKind::Pcm16 => {
-                        let src = std::slice::from_raw_parts(buffer as *const i16, sample_count);
-                        for &sample in src {
-                            if sample_producer.push(sample).is_err() {
-                                dropped += 1;
-                            }
-                        }
-                    }
-                    MixSampleKind::Float32 => {
-                        let src = std::slice::from_raw_parts(buffer as *const f32, sample_count);
-                        for &sample in src {
-                            // Soft clip then scale to full-scale i16
-                            let i16_sample =
-                                (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            if sample_producer.push(i16_sample).is_err() {
-                                dropped += 1;
-                            }
-                        }
-                    }
-                    MixSampleKind::Pcm32 => {
-                        let src = std::slice::from_raw_parts(buffer as *const i32, sample_count);
-                        for &sample in src {
-                            // 32-bit PCM → top 16 bits (common WASAPI integer path)
-                            let i16_sample = (sample >> 16) as i16;
-                            if sample_producer.push(i16_sample).is_err() {
-                                dropped += 1;
-                            }
-                        }
-                    }
-                    MixSampleKind::Pcm24 => {
-                        // Packed 24-bit little-endian PCM (3 bytes per sample)
-                        let bytes = std::slice::from_raw_parts(
-                            buffer,
-                            sample_count * 3,
-                        );
-                        for i in 0..sample_count {
-                            let o = i * 3;
-                            let raw = (bytes[o] as i32)
-                                | ((bytes[o + 1] as i32) << 8)
-                                | ((bytes[o + 2] as i32) << 16);
-                            // Sign-extend 24 → 32, then take high 16
-                            let signed = if raw & 0x80_0000 != 0 {
-                                raw | !0xFF_FFFF
-                            } else {
-                                raw
-                            };
-                            let i16_sample = (signed >> 8) as i16;
-                            if sample_producer.push(i16_sample).is_err() {
-                                dropped += 1;
-                            }
-                        }
-                    }
+                if frames_available > 0 {
+                    let sample_count = frames_available as usize * delivery_format.channels as usize;
+                    let dropped = push_capture_packet(
+                        buffer, sample_count, flags, source_kind, &mut sample_producer,
+                    );
+                    underruns.fetch_add(dropped, Ordering::Relaxed);
+                    frames_captured.fetch_add(frames_available as u64, Ordering::Relaxed);
                 }
 
-                if dropped > 0 {
-                    underruns.fetch_add(dropped as u64, Ordering::Relaxed);
-                }
-
-                frames_captured.fetch_add(frames_available as u64, Ordering::Relaxed);
+                capture_client.ReleaseBuffer(frames_available)?;
             }
-
-            capture_client.ReleaseBuffer(frames_available)?;
         }
 
         audio_client.Stop()?;
@@ -424,6 +458,87 @@ fn capture_thread_main(
         tracing::info!("WASAPI capture thread stopped.");
         Ok(())
     }
+}
+
+/// SILENT packets have no usable sample data, even when WASAPI returns a pointer.
+/// The pointer is read only for non-silent packets and must remain valid until release.
+///
+/// # Safety
+/// For a non-silent packet, a non-null pointer must cover `sample_count` values
+/// in `source_kind` format and have the alignment required by that format.
+unsafe fn push_capture_packet(
+    buffer: *const u8,
+    sample_count: usize,
+    flags: u32,
+    source_kind: MixSampleKind,
+    sample_producer: &mut crate::ring_buffer::AudioSampleProducer,
+) -> u64 {
+    // Only this thread writes to the ring; the reader can only free more slots.
+    // Drop a whole packet on overflow, never half a stereo sample frame.
+    if sample_producer.slots() < sample_count { return sample_count as u64; }
+    let mut dropped = 0;
+    if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+        for _ in 0..sample_count {
+            if sample_producer.push(0).is_err() { dropped += 1; }
+        }
+        return dropped;
+    }
+    if buffer.is_null() { return sample_count as u64; }
+        match source_kind {
+            MixSampleKind::Pcm16 => {
+                let src = std::slice::from_raw_parts(buffer as *const i16, sample_count);
+                for &sample in src {
+                    if sample_producer.push(sample).is_err() {
+                        dropped += 1;
+                    }
+                }
+            }
+            MixSampleKind::Float32 => {
+                let src = std::slice::from_raw_parts(buffer as *const f32, sample_count);
+                for &sample in src {
+                    // Soft clip then scale to full-scale i16
+                    let i16_sample =
+                        (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    if sample_producer.push(i16_sample).is_err() {
+                        dropped += 1;
+                    }
+                }
+            }
+            MixSampleKind::Pcm32 => {
+                let src = std::slice::from_raw_parts(buffer as *const i32, sample_count);
+                for &sample in src {
+                    // 32-bit PCM → top 16 bits (common WASAPI integer path)
+                    let i16_sample = (sample >> 16) as i16;
+                    if sample_producer.push(i16_sample).is_err() {
+                        dropped += 1;
+                    }
+                }
+            }
+            MixSampleKind::Pcm24 => {
+                // Packed 24-bit little-endian PCM (3 bytes per sample)
+                let bytes = std::slice::from_raw_parts(
+                    buffer,
+                    sample_count * 3,
+                );
+                for i in 0..sample_count {
+                    let o = i * 3;
+                    let raw = (bytes[o] as i32)
+                        | ((bytes[o + 1] as i32) << 8)
+                        | ((bytes[o + 2] as i32) << 16);
+                    // Sign-extend 24 → 32, then take high 16
+                    let signed = if raw & 0x80_0000 != 0 {
+                        raw | !0xFF_FFFF
+                    } else {
+                        raw
+                    };
+                    let i16_sample = (signed >> 8) as i16;
+                    if sample_producer.push(i16_sample).is_err() {
+                        dropped += 1;
+                    }
+                }
+            }
+        }
+    dropped
 }
 
 /// How to interpret bytes from `IAudioCaptureClient::GetBuffer`.

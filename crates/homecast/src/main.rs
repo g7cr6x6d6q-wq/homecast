@@ -79,6 +79,25 @@ fn main() -> eframe::Result<()> {
     }
 
     let settings = Settings::load();
+    // Reuse the app's existing network allowance for a bounded, audio-free
+    // protocol check. It does not open the UI or modify saved settings.
+    let realtime_ptp_test = std::env::var("AIRPLAY_REALTIME_PTP_TEST").as_deref() == Ok("1");
+    if (std::env::var("AIRPLAY_BUFFERED_TEST").as_deref() == Ok("1") || realtime_ptp_test)
+        && std::env::var("AIRPLAY_BUFFERED_SETUP_PROBE").as_deref() == Ok("1") {
+        let runtime = tokio::runtime::Runtime::new().expect("probe runtime");
+        let result = runtime.block_on(async {
+            let ip: std::net::IpAddr = settings.last_device_ip.as_deref()
+                .ok_or_else(|| anyhow::anyhow!("No saved diagnostic receiver address"))?.parse()?;
+            let addr = std::net::SocketAddr::new(ip, settings.last_device_port.unwrap_or(7000));
+            let mut rtsp = airplay_sender_core::RtspSession::new(addr);
+            if realtime_ptp_test { rtsp.probe_realtime_ptp_setup().await }
+            else { rtsp.probe_buffered_setup().await }
+        });
+        match result {
+            Ok(()) => std::process::exit(0),
+            Err(e) => { tracing::error!("BUFFERED SETUP PROBE FAILED: {e:#}"); std::process::exit(1); }
+        }
+    }
     info!(
         "HomeCast starting (auto_connect={}, latency={:?}, volume={} dB, ui={:?})",
         settings.auto_connect,
@@ -90,8 +109,10 @@ fn main() -> eframe::Result<()> {
     // First release launch: install Start Menu + Desktop shortcuts for one-click open.
     #[cfg(not(debug_assertions))]
     {
-        if let Err(e) = crate::startup::refresh_app_identity() {
-            tracing::warn!("Could not register HomeCast identity: {e:#}");
+        if std::env::var("AIRPLAY_BUFFERED_TEST").as_deref() != Ok("1") && !realtime_ptp_test {
+            if let Err(e) = crate::startup::refresh_app_identity() {
+                tracing::warn!("Could not register HomeCast identity: {e:#}");
+            }
         }
     }
 
@@ -110,7 +131,7 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_title("HomeCast")
         .with_icon(branding::window_icon())
-        .with_inner_size([400.0, 720.0])
+        .with_inner_size(settings.player_layout.window_size())
         .with_min_inner_size([380.0, 560.0])
         .with_visible(true);
 

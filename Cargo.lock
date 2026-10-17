@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-sender-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airplay-core",
  "airplay-crypto",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "airplay-windows-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "rtrb",
@@ -2205,7 +2205,7 @@ dependencies = [
 
 [[package]]
 name = "homecast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "airplay-sender-core",
  "airplay-windows-capture",

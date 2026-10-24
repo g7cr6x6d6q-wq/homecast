@@ -593,6 +593,10 @@ impl Worker {
         {
             Ok(()) => {
                 info!("Connected to {} via {}", row.name, profile.label());
+                static FIRST_CONNECT: std::sync::Once = std::sync::Once::new();
+                FIRST_CONNECT.call_once(|| {
+                    info!("Startup: first connection at {} ms", crate::ms_since_launch());
+                });
                 self.status = AppStatus::Connected;
                 self.connected_name = Some(row.name.clone());
                 self.connected_ip = Some(row.ip_display.clone());

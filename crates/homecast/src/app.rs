@@ -33,6 +33,7 @@ pub struct HomeCastApp {
     audio_apps: Vec<airplay_windows_capture::AudioApplication>,
     audio_apps_at: Option<std::time::Instant>,
     audio_apps_error: Option<String>,
+    first_frame_logged: bool,
 }
 
 impl HomeCastApp {
@@ -55,6 +56,7 @@ impl HomeCastApp {
             audio_apps: Vec::new(),
             audio_apps_at: None,
             audio_apps_error: None,
+            first_frame_logged: false,
         }
     }
 
@@ -1339,6 +1341,10 @@ impl eframe::App for HomeCastApp {
             });
 
         self.flush_settings_if_needed();
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            tracing::info!("Startup: first frame built at {} ms", crate::ms_since_launch());
+        }
         if matches!(
             snap.status,
             AppStatus::Connecting | AppStatus::Discovering | AppStatus::Connected

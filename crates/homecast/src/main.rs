@@ -14,7 +14,8 @@ mod theme;
 mod toast;
 mod tray;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -25,7 +26,15 @@ use app::HomeCastApp;
 use backend::spawn_backend;
 use settings::{Settings, UiMode};
 
+static LAUNCHED: OnceLock<Instant> = OnceLock::new();
+
+/// Milliseconds since `main` started, for startup timing logs.
+pub fn ms_since_launch() -> u128 {
+    LAUNCHED.get().map_or(0, |t| t.elapsed().as_millis())
+}
+
 fn main() -> eframe::Result<()> {
+    LAUNCHED.get_or_init(Instant::now);
     // mdns-sd emits ERROR "closed channel" on normal teardown — silence that crate.
     // Override with RUST_LOG if you need mdns debug (e.g. RUST_LOG=debug,mdns_sd=info).
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {

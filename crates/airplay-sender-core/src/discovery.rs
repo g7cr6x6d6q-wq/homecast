@@ -249,6 +249,17 @@ impl AirPlayDevice {
 /// It is recommended to call this from a `tokio::task::spawn_blocking`
 /// or a dedicated thread if you are in an async context.
 pub fn discover_airplay_devices(timeout: Duration) -> Result<Vec<AirPlayDevice>> {
+    discover_airplay_devices_notify(timeout, |_| {})
+}
+
+/// Like [`discover_airplay_devices`], but calls `on_found` with each new raw
+/// endpoint as soon as it resolves (before merging/sorting), so callers can act
+/// on a known device without waiting for the full `timeout`. This PC's own
+/// HomeCast speaker is never reported.
+pub fn discover_airplay_devices_notify(
+    timeout: Duration,
+    mut on_found: impl FnMut(&AirPlayDevice),
+) -> Result<Vec<AirPlayDevice>> {
     let daemon = ServiceDaemon::new().context("Failed to create mDNS daemon")?;
 
     // Browse both AirPlay and classic RAOP (AirServer / older receivers often use RAOP).
@@ -318,6 +329,9 @@ pub fn discover_airplay_devices(timeout: Duration) -> Result<Vec<AirPlayDevice>>
                             device.port,
                             device.receiver_kind()
                         );
+                        if !device.is_this_homecast_instance() {
+                            on_found(&device);
+                        }
                         devices.push(device);
                     }
                 }
@@ -469,6 +483,21 @@ pub async fn discover_airplay_devices_async(timeout: Duration) -> Result<Vec<Air
     tokio::task::spawn_blocking(move || discover_airplay_devices(timeout))
         .await
         .context("Discovery task panicked")?
+}
+
+/// Async wrapper around [`discover_airplay_devices_notify`]: each endpoint is
+/// sent on `found` as it resolves; the full merged list is returned at the end.
+pub async fn discover_airplay_devices_streaming(
+    timeout: Duration,
+    found: tokio::sync::mpsc::UnboundedSender<AirPlayDevice>,
+) -> Result<Vec<AirPlayDevice>> {
+    tokio::task::spawn_blocking(move || {
+        discover_airplay_devices_notify(timeout, |d| {
+            let _ = found.send(d.clone());
+        })
+    })
+    .await
+    .context("Discovery task panicked")?
 }
 
 /// Prints a nicely formatted, numbered list of discovered devices.

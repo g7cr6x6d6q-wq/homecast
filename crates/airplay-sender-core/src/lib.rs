@@ -28,7 +28,8 @@ pub mod windows_sender;
 pub use config::SenderConfig;
 pub use crypto::{AirPlayAudioCipher, AirPlaySessionKey};
 pub use discovery::{
-    discover_airplay_devices, discover_airplay_devices_async, filter_audio_capable,
+    discover_airplay_devices, discover_airplay_devices_async, discover_airplay_devices_notify,
+    discover_airplay_devices_streaming, filter_audio_capable,
     find_device_by_name, load_device, print_device_list, save_device, select_device_by_index,
     AirPlayDevice, ReceiverKind,
 };

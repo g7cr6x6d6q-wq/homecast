@@ -33,7 +33,32 @@ pub struct HomeCastApp {
     audio_apps: Vec<airplay_windows_capture::AudioApplication>,
     audio_apps_at: Option<std::time::Instant>,
     audio_apps_error: Option<String>,
+    /// In-flight WASAPI enumerations (run off the UI thread).
+    capture_list_rx: Option<Listing<Vec<airplay_windows_capture::AudioDevice>>>,
+    audio_apps_rx: Option<Listing<Result<Vec<airplay_windows_capture::AudioApplication>, String>>>,
     first_frame_logged: bool,
+}
+
+type Listing<T> = std::sync::mpsc::Receiver<T>;
+
+/// Run a slow enumeration on its own thread and repaint when it finishes.
+fn spawn_listing<T: Send + 'static>(ctx: &egui::Context, list: impl FnOnce() -> T + Send + 'static) -> Listing<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(list());
+        ctx.request_repaint();
+    });
+    rx
+}
+
+/// Take a finished listing, clearing the slot when it's done (or its thread died).
+fn take_listing<T>(slot: &mut Option<Listing<T>>) -> Option<T> {
+    match slot.as_ref()?.try_recv() {
+        Ok(value) => { *slot = None; Some(value) }
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => { *slot = None; None }
+    }
 }
 
 impl HomeCastApp {
@@ -56,6 +81,8 @@ impl HomeCastApp {
             audio_apps: Vec::new(),
             audio_apps_at: None,
             audio_apps_error: None,
+            capture_list_rx: None,
+            audio_apps_rx: None,
             first_frame_logged: false,
         }
     }
@@ -591,16 +618,23 @@ impl HomeCastApp {
                 ui.add_space(10.0);
                 if self.settings.capture_application.is_some() {
                     ui.label(theme::body("Audio app"));
-                    let stale = self.audio_apps_at.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(4));
-                    if stale {
-                        match airplay_windows_capture::enumerate_audio_applications() {
+                    if let Some(result) = take_listing(&mut self.audio_apps_rx) {
+                        match result {
                             Ok(apps) => { self.audio_apps = apps; self.audio_apps_error = None; },
-                            Err(error) => { self.audio_apps.clear(); self.audio_apps_error = Some(error.to_string()); },
+                            Err(error) => { self.audio_apps.clear(); self.audio_apps_error = Some(error); },
                         }
+                    }
+                    let stale = self.audio_apps_at.is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(4));
+                    if stale && self.audio_apps_rx.is_none() {
+                        self.audio_apps_rx = Some(spawn_listing(ui.ctx(), || {
+                            airplay_windows_capture::enumerate_audio_applications().map_err(|e| e.to_string())
+                        }));
                         self.audio_apps_at = Some(std::time::Instant::now());
                     }
+                    // Until the first list arrives, don't claim the saved app is missing.
+                    let first_load = self.audio_apps_rx.is_some() && self.audio_apps.is_empty() && self.audio_apps_error.is_none();
                     let mut selected = self.settings.capture_application.clone().unwrap_or_default();
-                    let available = self.audio_apps.iter().any(|app| app.executable == selected);
+                    let available = first_load || self.audio_apps.iter().any(|app| app.executable == selected);
                     let label = if selected.is_empty() { "Choose an app".into() }
                         else if available { application_name(&selected) }
                         else { format!("{} · not available", application_name(&selected)) };
@@ -619,7 +653,9 @@ impl HomeCastApp {
                         });
                     self.settings.capture_application = Some(selected);
                     ui.add_space(6.0);
-                    if self.audio_apps.is_empty() {
+                    if first_load {
+                        ui.label(theme::caption("Looking for audio apps…"));
+                    } else if self.audio_apps.is_empty() {
                         ui.label(theme::caption(if self.audio_apps_error.is_some() {
                             "Couldn't read audio apps. Try refreshing the list."
                         } else { "Open your music app or browser and play audio briefly so it appears here." }));
@@ -636,9 +672,13 @@ impl HomeCastApp {
                 let stale = self
                     .capture_list_at
                     .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(4));
-                if stale {
-                    self.capture_list =
-                        airplay_windows_capture::enumerate_loopback_devices().unwrap_or_default();
+                if let Some(list) = take_listing(&mut self.capture_list_rx) {
+                    self.capture_list = list;
+                }
+                if stale && self.capture_list_rx.is_none() {
+                    self.capture_list_rx = Some(spawn_listing(ui.ctx(), || {
+                        airplay_windows_capture::enumerate_loopback_devices().unwrap_or_default()
+                    }));
                     self.capture_list_at = Some(std::time::Instant::now());
                 }
                 let devices = self.capture_list.clone();
@@ -1102,7 +1142,7 @@ mod volume_tests {
                         txt_records: vec![],
                         service_type: String::new(),
                     };
-                    snap.devices.push(crate::backend::DeviceRow {
+                    std::sync::Arc::make_mut(&mut snap.devices).push(crate::backend::DeviceRow {
                         name: device.name.clone(),
                         host: String::new(),
                         model: None,
@@ -1115,7 +1155,7 @@ mod volume_tests {
                 }
                 snap.status = status;
                 if status != AppStatus::Connected {
-                    snap.devices.clear();
+                    snap.devices = Default::default();
                     snap.error_code = crate::backend::ErrorCode::NoDevices;
                     snap.now_playing_title = None;
                 }

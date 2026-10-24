@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airplay_sender_core::{
-    discover_airplay_devices_async, find_fairplay_helper, set_inbound_play_ahead_ms, AirPlayDevice,
+    discover_airplay_devices_async, discover_airplay_devices_streaming, find_fairplay_helper, set_inbound_play_ahead_ms, AirPlayDevice,
     AirPlaySession, ReceiverConfig, ReceiverKind, ReceiverProfile, ReceiverSession, ReceiverStatus,
     SenderConfig,
 };
@@ -85,7 +85,7 @@ pub struct UiSnapshot {
     pub status: AppStatus,
     pub error_code: ErrorCode,
     pub error_detail: String,
-    pub devices: Vec<DeviceRow>,
+    pub devices: Arc<Vec<DeviceRow>>,
     pub selected: Option<usize>,
     pub connected_name: Option<String>,
     /// Identity of the live stream target (for connect-to-switch).
@@ -102,7 +102,7 @@ pub struct UiSnapshot {
     pub now_playing_title: Option<String>,
     pub now_playing_artist: Option<String>,
     /// JPEG cover art for the UI hero (from SMTC).
-    pub now_playing_art: Option<Vec<u8>>,
+    pub now_playing_art: Option<Arc<[u8]>>,
     pub media_playing: bool,
     pub media_controls: media::MediaControls,
     /// R0 receiver: advertising as a classic RAOP speaker.
@@ -125,7 +125,7 @@ impl Default for UiSnapshot {
             status: AppStatus::Disconnected,
             error_code: ErrorCode::None,
             error_detail: String::new(),
-            devices: Vec::new(),
+            devices: Arc::default(),
             selected: None,
             connected_name: None,
             connected_ip: None,
@@ -177,7 +177,7 @@ pub enum Command {
 
 struct Worker {
     session: AirPlaySession,
-    devices: Vec<DeviceRow>,
+    devices: Arc<Vec<DeviceRow>>,
     selected: Option<usize>,
     status: AppStatus,
     error_code: ErrorCode,
@@ -200,7 +200,7 @@ struct Worker {
     last_media_fp: String,
     now_playing_title: Option<String>,
     now_playing_artist: Option<String>,
-    now_playing_art: Option<Vec<u8>>,
+    now_playing_art: Option<Arc<[u8]>>,
     media_playing: bool,
     media_controls: media::MediaControls,
     media_tick: u32,
@@ -384,17 +384,20 @@ impl Worker {
     }
 
     async fn discover(&mut self) {
-        let scan = self.begin_discovery();
+        let (scan, _) = self.begin_discovery();
         let result = scan.await.unwrap_or_else(|e| Err(anyhow::anyhow!("discovery task: {e}")));
         self.apply_discovery(result);
     }
 
     /// Publish "Discovering" and start the mDNS scan without blocking the worker.
-    fn begin_discovery(&mut self) -> DiscoveryScan {
+    /// Endpoints are also streamed on the returned receiver as they resolve.
+    fn begin_discovery(&mut self) -> (DiscoveryScan, mpsc::UnboundedReceiver<AirPlayDevice>) {
         self.status = AppStatus::Discovering;
         self.clear_error();
         self.publish();
-        tokio::spawn(discover_airplay_devices_async(Duration::from_secs(4)))
+        let (found_tx, found_rx) = mpsc::unbounded_channel();
+        let scan = tokio::spawn(discover_airplay_devices_streaming(Duration::from_secs(4), found_tx));
+        (scan, found_rx)
     }
 
     fn apply_discovery(&mut self, result: anyhow::Result<Vec<AirPlayDevice>>) {
@@ -410,7 +413,7 @@ impl Worker {
                     )
                 });
 
-                self.devices = list.into_iter().map(device_row).collect();
+                self.devices = Arc::new(list.into_iter().map(device_row).collect());
 
                 if self.devices.is_empty() {
                     self.set_error(ErrorCode::NoDevices, "No AirPlay devices on the network");
@@ -731,7 +734,7 @@ impl Worker {
         } else {
             Some(np.artist.clone())
         };
-        self.now_playing_art = np.artwork_jpeg.clone();
+        self.now_playing_art = np.artwork_jpeg.clone().map(Arc::from);
 
         let title = if np.title.is_empty() {
             "System Audio".to_string()
@@ -865,7 +868,7 @@ impl Worker {
         let mut target = previous.clone();
         match discover_airplay_devices_async(Duration::from_secs(4)).await {
             Ok(devices) => {
-                self.devices = devices.into_iter().map(device_row).collect();
+                self.devices = Arc::new(devices.into_iter().map(device_row).collect());
                 self.selected = recovery_device_index(&self.devices, &previous);
                 if let Some(index) = self.selected {
                     target = self.devices[index].device.clone();
@@ -930,13 +933,7 @@ impl Worker {
     }
 
     async fn auto_connect(&mut self, settings: &Settings) {
-        if !settings.auto_connect {
-            return;
-        }
-        if settings.last_device_name.is_none()
-            && settings.last_device_host.is_none()
-            && settings.last_device_ip.is_none()
-        {
+        if !wants_auto_connect(settings) {
             return;
         }
 
@@ -972,19 +969,40 @@ impl Worker {
             });
 
         if let Some(idx) = idx {
-            self.selected = Some(idx);
-            self.volume_db = settings.volume_db;
-            self.muted = settings.muted;
-            self.latency = settings.latency_profile;
-            info!(
-                "Auto-connect to '{}' (ip={:?} port={:?})",
-                self.devices[idx].name, settings.last_device_ip, settings.last_device_port
-            );
-            self.connect_selected().await;
+            self.auto_connect_to(idx, settings).await;
         } else {
             warn!("Auto-connect: last device not found on network");
         }
     }
+
+    async fn auto_connect_to(&mut self, idx: usize, settings: &Settings) {
+        self.selected = Some(idx);
+        self.volume_db = settings.volume_db;
+        self.muted = settings.muted;
+        self.latency = settings.latency_profile;
+        info!(
+            "Auto-connect to '{}' (ip={:?} port={:?})",
+            self.devices[idx].name, settings.last_device_ip, settings.last_device_port
+        );
+        self.connect_selected().await;
+    }
+}
+
+fn wants_auto_connect(settings: &Settings) -> bool {
+    settings.auto_connect
+        && (settings.last_device_name.is_some()
+            || settings.last_device_host.is_some()
+            || settings.last_device_ip.is_some())
+}
+
+/// The exact endpoint (IP and port) HomeCast last streamed to. Only this is
+/// safe to connect before the scan finishes: host/name matches may still be
+/// replaced by a better endpoint for the same receiver once results merge.
+fn is_saved_endpoint(settings: &Settings, row: &DeviceRow) -> bool {
+    matches!(
+        (settings.last_device_ip.as_deref(), settings.last_device_port),
+        (Some(ip), Some(port)) if row.ip_display == ip && row.port == port
+    )
 }
 
 type DiscoveryScan = tokio::task::JoinHandle<anyhow::Result<Vec<AirPlayDevice>>>;
@@ -1007,6 +1025,28 @@ mod recovery_tests {
             txt_records: vec![],
             service_type: "_airplay._tcp.local.".into(),
         }
+    }
+
+    #[test]
+    fn early_auto_connect_requires_exact_saved_endpoint() {
+        let row = device_row(device("Kitchen", "kitchen.local.", "192.168.1.50"));
+        let mut settings = Settings {
+            auto_connect: true,
+            last_device_ip: Some("192.168.1.50".into()),
+            last_device_port: Some(7000),
+            ..Settings::default()
+        };
+        assert!(wants_auto_connect(&settings));
+        assert!(is_saved_endpoint(&settings, &row));
+
+        settings.last_device_port = Some(5000);
+        assert!(!is_saved_endpoint(&settings, &row));
+
+        // Host/name-only matches wait for the full scan.
+        settings.last_device_ip = None;
+        settings.last_device_port = None;
+        settings.last_device_host = Some("kitchen.local.".into());
+        assert!(!is_saved_endpoint(&settings, &row));
     }
 
     #[test]
@@ -1109,7 +1149,7 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
     runtime.spawn(async move {
         let mut worker = Worker {
             session: AirPlaySession::new(SenderConfig::default()),
-            devices: Vec::new(),
+            devices: Arc::default(),
             selected: None,
             status: AppStatus::Disconnected,
             error_code: ErrorCode::None,
@@ -1172,8 +1212,11 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
 
         // Initial discovery runs in the background so volume/mute/receiver
         // commands are serviced during the 4 s scan; auto-connect follows it.
-        let mut scan = Some(worker.begin_discovery());
-        let mut auto_connect_pending = true;
+        let (initial_scan, found_rx) = worker.begin_discovery();
+        let mut scan = Some(initial_scan);
+        let mut auto_connect_pending = wants_auto_connect(&initial);
+        // Watch endpoints as they resolve while an early auto-connect is possible.
+        let mut found_rx = auto_connect_pending.then_some(found_rx);
         // Select/Connect need the device list, so hold them until the scan lands.
         let mut deferred: Vec<Command> = Vec::new();
 
@@ -1184,8 +1227,23 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
 
         loop {
             tokio::select! {
+                found = async { found_rx.as_mut().unwrap().recv().await }, if found_rx.is_some() => {
+                    let Some(device) = found else { found_rx = None; continue; };
+                    let row = device_row(device);
+                    if is_saved_endpoint(&initial, &row) {
+                        found_rx = None;
+                        auto_connect_pending = false;
+                        info!(
+                            "Auto-connect: saved endpoint answered at {} ms, connecting while the scan continues",
+                            crate::ms_since_launch()
+                        );
+                        worker.devices = Arc::new(vec![row]);
+                        worker.auto_connect_to(0, &initial).await;
+                    }
+                }
                 result = async { scan.as_mut().unwrap().await }, if scan.is_some() => {
                     scan = None;
+                    found_rx = None;
                     worker.apply_discovery(
                         result.unwrap_or_else(|e| Err(anyhow::anyhow!("discovery task: {e}"))),
                     );
@@ -1213,7 +1271,7 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                         }
                         Command::Discover => {
                             if scan.is_none() {
-                                scan = Some(worker.begin_discovery());
+                                scan = Some(worker.begin_discovery().0);
                             }
                         }
                         Command::Select(i) => {

@@ -384,11 +384,21 @@ impl Worker {
     }
 
     async fn discover(&mut self) {
+        let scan = self.begin_discovery();
+        let result = scan.await.unwrap_or_else(|e| Err(anyhow::anyhow!("discovery task: {e}")));
+        self.apply_discovery(result);
+    }
+
+    /// Publish "Discovering" and start the mDNS scan without blocking the worker.
+    fn begin_discovery(&mut self) -> DiscoveryScan {
         self.status = AppStatus::Discovering;
         self.clear_error();
         self.publish();
+        tokio::spawn(discover_airplay_devices_async(Duration::from_secs(4)))
+    }
 
-        match discover_airplay_devices_async(Duration::from_secs(4)).await {
+    fn apply_discovery(&mut self, result: anyhow::Result<Vec<AirPlayDevice>>) {
+        match result {
             Ok(list) => {
                 // Prefer previously selected endpoint when re-discovering (multi-device).
                 let prev = self.selected.and_then(|i| self.devices.get(i)).map(|d| {
@@ -973,6 +983,8 @@ impl Worker {
     }
 }
 
+type DiscoveryScan = tokio::task::JoinHandle<anyhow::Result<Vec<AirPlayDevice>>>;
+
 fn recovery_can_run(status: AppStatus, attempts: u32) -> bool {
     status == AppStatus::Connected || (status == AppStatus::Connecting && attempts > 0)
 }
@@ -1154,9 +1166,12 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
             worker.start_receiver().await;
         }
 
-        // Initial discovery + optional auto-connect
-        worker.discover().await;
-        worker.auto_connect(&initial).await;
+        // Initial discovery runs in the background so volume/mute/receiver
+        // commands are serviced during the 4 s scan; auto-connect follows it.
+        let mut scan = Some(worker.begin_discovery());
+        let mut auto_connect_pending = true;
+        // Select/Connect need the device list, so hold them until the scan lands.
+        let mut deferred: Vec<Command> = Vec::new();
 
         let mut health = tokio::time::interval(Duration::from_secs(2));
         health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1165,10 +1180,38 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
 
         loop {
             tokio::select! {
+                result = async { scan.as_mut().unwrap().await }, if scan.is_some() => {
+                    scan = None;
+                    worker.apply_discovery(
+                        result.unwrap_or_else(|e| Err(anyhow::anyhow!("discovery task: {e}"))),
+                    );
+                    if std::mem::take(&mut auto_connect_pending) {
+                        worker.auto_connect(&initial).await;
+                    }
+                    for cmd in std::mem::take(&mut deferred) {
+                        match cmd {
+                            Command::Select(i) => {
+                                if i < worker.devices.len() {
+                                    worker.selected = Some(i);
+                                    worker.publish();
+                                }
+                            }
+                            Command::Connect => worker.connect_selected().await,
+                            _ => {}
+                        }
+                    }
+                }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
                     match cmd {
-                        Command::Discover => worker.discover().await,
+                        cmd @ (Command::Select(_) | Command::Connect) if scan.is_some() => {
+                            deferred.push(cmd);
+                        }
+                        Command::Discover => {
+                            if scan.is_none() {
+                                scan = Some(worker.begin_discovery());
+                            }
+                        }
                         Command::Select(i) => {
                             if i < worker.devices.len() {
                                 worker.selected = Some(i);

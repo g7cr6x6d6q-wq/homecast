@@ -110,18 +110,35 @@ pub fn install_app_shortcuts() -> Result<()> {
 }
 
 /// Migrate old shortcuts too: their AUMID and icon may be missing.
+/// The AUMID must be set before the window exists; the shortcut rewrite runs
+/// in the background so shell COM and `.lnk` writes don't delay startup.
 pub fn refresh_app_identity() -> Result<()> {
     unsafe { SetCurrentProcessExplicitAppUserModelID(w!("HomeCast.Desktop"))?; }
-    install_shortcuts_on_sta(false)
+    std::thread::Builder::new()
+        .name("homecast-shortcuts".into())
+        .spawn(|| {
+            if let Err(e) = shortcuts_on_sta(false) {
+                tracing::warn!("Could not refresh HomeCast shortcuts: {e:#}");
+            }
+        })
+        .context("spawn shortcut refresh thread")?;
+    Ok(())
 }
 
 fn install_shortcuts_on_sta(force_desktop: bool) -> Result<()> {
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || shortcuts_on_sta(force_desktop))
+        .join()
+        .map_err(|_| anyhow::anyhow!("shortcut registration thread panicked"))?
+}
+
+/// Call on a thread that has not initialized COM yet.
+fn shortcuts_on_sta(force_desktop: bool) -> Result<()> {
+    unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let result = install_shortcuts_inner(force_desktop);
         CoUninitialize();
         result
-    }).join().map_err(|_| anyhow::anyhow!("shortcut registration thread panicked"))?
+    }
 }
 
 fn install_shortcuts_inner(force_desktop: bool) -> Result<()> {

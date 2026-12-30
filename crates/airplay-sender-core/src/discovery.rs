@@ -117,7 +117,7 @@ impl AirPlayDevice {
             .to_lowercase();
         let blob = format!("{name_host} {model} {txt}");
 
-        // 0) Our own receiver advertise (must win over minilab/AirServer heuristics).
+        // 0) Our own receiver advertise (must win over AirServer heuristics).
         if name_host.contains("homecast")
             || blob.contains("manufacturer=homecast")
             || model.contains("homecast")
@@ -126,13 +126,11 @@ impl AirPlayDevice {
         }
 
         // 1) Explicit AirServer / Xbox (before model spoof checks)
-        // PC AirServer often uses a machine hostname (e.g. MINILAB) while spoofing AppleTV.
-        // Do not treat "minilab" alone as AirServer when the name is HomeCast (handled above).
+        // PC AirServer often uses a machine hostname while spoofing AppleTV.
         if name_host.contains("xbox")
             || name_host.contains("airserver")
             || blob.contains("airsquirrels")
             || blob.contains("airserver")
-            || (blob.contains("minilab") && !name_host.contains("homecast"))
         {
             return ReceiverKind::AirServer;
         }
@@ -589,7 +587,7 @@ mod tests {
 
     #[test]
     fn local_homecast_is_not_a_send_target() {
-        let mut mine = dev("MINILAB HomeCast", 5000, "homecast");
+        let mut mine = dev("DESKTOP HomeCast", 5000, "homecast");
         mine.addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
         mine.txt_records
             .push(("manufacturer".into(), "HomeCast".into()));

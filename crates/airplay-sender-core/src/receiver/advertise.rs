@@ -10,9 +10,9 @@ use tracing::{debug, info, warn};
 /// Advertises HomeCast as a speaker on the LAN (`_raop._tcp` + `_airplay._tcp`).
 pub struct RaopAdvertiser {
     daemon: ServiceDaemon,
-    /// RAOP instance e.g. `AABBCCDDEEFF@MINILAB-HomeCast`
+    /// RAOP instance e.g. `AABBCCDDEEFF@DESKTOP-HomeCast`
     raop_instance: String,
-    /// AirPlay instance e.g. `MINILAB HomeCast`
+    /// AirPlay instance e.g. `DESKTOP HomeCast`
     airplay_instance: String,
     port: u16,
     friendly_name: String,

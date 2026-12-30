@@ -18,7 +18,7 @@ Split view keeps the player and speaker list side by side:
 
 Settings cover layout, capture, latency, and using this PC as a speaker:
 
-![HomeCast Settings for layout, speakers, and capture](docs/images/settings.png)
+![HomeCast Settings for layout, speakers, and capture](docs/images/settings-speakers.png)
 
 ![HomeCast Settings for latency, receiver mode, and AirPlay receive](docs/images/settings-receive.png)
 

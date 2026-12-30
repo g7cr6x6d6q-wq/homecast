@@ -1,27 +1,16 @@
 # Contributing to HomeCast
 
-HomeCast is a Windows app for sending and receiving AirPlay audio.
+HomeCast is a Windows app that sends PC audio to AirPlay speakers and can receive AirPlay as a speaker.
 
-## Philosophy
+## Before you change code
 
-- We stand on the shoulders of giants: **airplay2-rs** (protocol + jitter engineering) and **AirSend** (Windows real-time + WASAPI integration).
-- All major decisions must be justified against the approved plan in `research/plan.md`.
-- Latency and audio quality are the #1 and #2 priorities. Convenience and UI polish come after a working, stable core.
+1. Read the [README](README.md) and [setup guide](docs/SETUP.md).
+2. Build with `cargo run --locked --release -p homecast`.
+3. Run `cargo test --locked --workspace`.
+4. If you change playback, pairing, or capture, test on a real speaker when you can. A HomePod is the best check.
 
-## Before Opening a PR
-
-1. Read the plan (especially the "Proven Strategies" and "Verification" sections).
-2. Run the latency/glitch verification steps on real hardware (HomePod preferred).
-3. Prefer extending or contributing back to the upstream projects when possible.
-
-## Development Setup
-
-See the top-level README and `research/plan.md` for the current recommended workflow.
+Keep user-facing text plain. Put protocol detail in code comments only when it helps the next person working on that file.
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the GPL-2.0-only license of the project.
-
-## Code of Conduct
-
-Be excellent to each other. This is audio engineering — precision and humility matter.
+By contributing, you agree that your contributions are licensed under GPL-2.0-only, the same license as HomeCast.

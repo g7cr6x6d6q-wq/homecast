@@ -27,8 +27,19 @@ tmp_*
 *.exe
 !native/fairplay-sap/fairplay_sap.exe
 
-# Capture dumps / lab notebooks (not required to build or run)
-/research/fixtures/
-/research/doubletake/
-/research/doubletake-fairplay/
-/research/tools/
+# Local lab notes, design drafts, and one-off diagnostics
+/research/
+/design/
+/docs/HOMECAST_QA.md
+/docs/ALAC_DIAGNOSTICS.md
+/docs/AUDIO_CAPTURE.md
+/docs/AUDIO_EVENT_DIAGNOSTICS.md
+/docs/BUFFERED_TEST.md
+/docs/CONNECTION_RECOVERY.md
+/docs/IPHONE_PACKET_CAPTURE.md
+/docs/LATENCY_TUNING.md
+/docs/REALTIME_PTP_TEST.md
+/docs/VIRTUAL_AUDIO_CABLES.md
+/scripts/*
+!/scripts/package.ps1
+!/scripts/prepare-icon.ps1

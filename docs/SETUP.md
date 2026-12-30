@@ -19,10 +19,10 @@ You do **not** need VB-CABLE or any other virtual driver.
 
 Full policy: [AUDIO_CAPTURE.md](./AUDIO_CAPTURE.md).
 
-## Building
+## Building from the directory containing your clone
 
 ```powershell
-cd C:\Users\av143\Grok\airplay-sender
+cd homecast
 cargo check
 ```
 

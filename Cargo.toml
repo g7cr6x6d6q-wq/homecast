@@ -41,12 +41,12 @@ windows = { version = "0.62", features = [
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 
 [profile.release]
 lto = true
 codegen-units = 1
-opt-level = 3
+opt-level = "z"
 strip = true
 
 [patch.crates-io]

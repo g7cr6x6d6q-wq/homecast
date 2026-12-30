@@ -34,12 +34,19 @@ pub fn ms_since_launch() -> u128 {
 }
 
 fn main() -> eframe::Result<()> {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+
     LAUNCHED.get_or_init(Instant::now);
     // mdns-sd emits ERROR "closed channel" on normal teardown — silence that crate.
     // Override with RUST_LOG if you need mdns debug (e.g. RUST_LOG=debug,mdns_sd=info).
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new("info,mdns_sd=off")
-    });
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            Targets::new()
+                .with_default(LevelFilter::INFO)
+                .with_target("mdns_sd", LevelFilter::OFF)
+        });
 
     let log_dir = Settings::log_dir().unwrap_or_else(|_| {
         std::env::temp_dir().join("HomeCast").join("logs")
@@ -70,9 +77,9 @@ fn main() -> eframe::Result<()> {
             eprintln!("HomeCast log: {}", log_path.display());
         }
         Err(e) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_target(false)
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().with_target(false))
                 .init();
             eprintln!("Could not open log file: {e}");
         }
@@ -153,6 +160,7 @@ fn main() -> eframe::Result<()> {
         "HomeCast",
         native_options,
         Box::new(move |cc| {
+            crate::theme::install_fonts(&cc.egui_ctx);
             crate::theme::apply_style(&cc.egui_ctx);
 
             // Capture HWND for native show/hide from tray (works while egui is idle).

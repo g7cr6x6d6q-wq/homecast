@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use airplay_sender_core::{
-    discover_airplay_devices_async, discover_airplay_devices_streaming, find_fairplay_helper, set_inbound_play_ahead_ms, AirPlayDevice,
-    AirPlaySession, ReceiverConfig, ReceiverKind, ReceiverProfile, ReceiverSession, ReceiverStatus,
-    SenderConfig,
+    discover_airplay_devices_async, discover_airplay_devices_streaming, find_fairplay_helper,
+    set_inbound_play_ahead_ms, AirPlayDevice, AirPlaySession, ReceiverConfig, ReceiverKind, ReceiverProfile,
+    ReceiverSession, ReceiverStatus, SenderConfig,
 };
 use airplay_windows_capture::CaptureConfig;
-use tokio::sync::{mpsc, Mutex};
+use std::sync::Mutex;
+use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::media;
@@ -80,8 +81,31 @@ pub struct DeviceRow {
     pub device: AirPlayDevice,
 }
 
+impl DeviceRow {
+    pub fn key(&self) -> String {
+        let host = self.host.trim_end_matches('.');
+        format!(
+            "{}:{}",
+            if host.is_empty() { &self.ip_display } else { host }.to_ascii_lowercase(),
+            self.port
+        )
+    }
+}
+
+fn unique_index(devices: &[DeviceRow], key: &str) -> Option<usize> {
+    let mut matches = devices.iter().enumerate().filter(|(_, d)| d.key() == key);
+    let (i, _) = matches.next()?;
+    matches.next().is_none().then_some(i)
+}
+
 #[derive(Debug, Clone)]
 pub struct UiSnapshot {
+    pub selected_label: Option<String>,
+    pub capture_ready: bool,
+    pub scanning: bool,
+    pub target: Option<DeviceRow>,
+    pub volume_db: f32,
+    pub latency: LatencyProfile,
     pub status: AppStatus,
     pub error_code: ErrorCode,
     pub error_detail: String,
@@ -122,6 +146,12 @@ pub struct UiSnapshot {
 impl Default for UiSnapshot {
     fn default() -> Self {
         Self {
+            selected_label: None,
+            capture_ready: true,
+            scanning: false,
+            target: None,
+            volume_db: -12.0,
+            latency: LatencyProfile::Normal,
             status: AppStatus::Disconnected,
             error_code: ErrorCode::None,
             error_detail: String::new(),
@@ -159,9 +189,10 @@ impl Default for UiSnapshot {
 
 pub enum Command {
     Discover,
-    Select(usize),
-    Connect,
+    Select(String),
+    Connect(String),
     Disconnect,
+    SpeakerPreferences(std::collections::BTreeMap<String, crate::settings::Speaker>),
     SetVolumeDb(f32),
     SetMuted(bool),
     SetLatency(LatencyProfile),
@@ -171,11 +202,13 @@ pub enum Command {
     /// Apply settings fields that affect the live session.
     ApplySettings(Settings),
     /// Start / stop classic RAOP receiver (R0).
-    SetReceiveEnabled(bool),
+    SetReceiveEnabled(bool, String),
     Shutdown(std::sync::mpsc::Sender<()>),
 }
 
 struct Worker {
+    scanning: bool,
+    speakers: std::collections::BTreeMap<String, crate::settings::Speaker>,
     session: AirPlaySession,
     devices: Arc<Vec<DeviceRow>>,
     selected: Option<usize>,
@@ -192,8 +225,8 @@ struct Worker {
     user_wants_connected: bool,
     reconnect_attempts: u32,
     next_reconnect_at: Option<std::time::Instant>,
-    last_packets: u64,
-    stall_ticks: u32,
+    connection_health: ConnectionHealth,
+    recovery_started_at: Option<std::time::Instant>,
     last_pkt_sample: u64,
     pkt_rate_ema: f32,
     /// Last SMTC fingerprint we pushed to the receiver.
@@ -217,15 +250,61 @@ struct Worker {
     capture_device: String,
     capture_application: Option<String>,
     capture_application_pid: Option<u32>,
-    last_health_wall: Option<std::time::SystemTime>,
     snapshot_tx: Arc<Mutex<UiSnapshot>>,
 }
 
-fn device_row(d: AirPlayDevice) -> DeviceRow {
-    let ip = d
-        .best_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| "—".into());
+/// Track health within one connection, never across time spent reconnecting.
+struct ConnectionHealth {
+    last_wall: std::time::SystemTime,
+    last_packets: u64,
+    stall_ticks: u32,
+}
+
+struct HealthSample {
+    gap: Duration,
+    packets_advanced: bool,
+    stalled_ticks: u32,
+}
+
+impl ConnectionHealth {
+    fn new(now: std::time::SystemTime, packets: u64) -> Self {
+        Self {
+            last_wall: now,
+            last_packets: packets,
+            stall_ticks: 0,
+        }
+    }
+
+    fn sample(&mut self, now: std::time::SystemTime, packets: u64) -> HealthSample {
+        let gap = now.duration_since(self.last_wall).unwrap_or_default();
+        self.last_wall = now;
+        let packets_advanced = packets > self.last_packets;
+        self.stall_ticks = if packets_advanced {
+            0
+        } else {
+            self.stall_ticks.saturating_add(1)
+        };
+        self.last_packets = packets;
+        HealthSample {
+            gap,
+            packets_advanced,
+            stalled_ticks: self.stall_ticks,
+        }
+    }
+}
+
+impl HealthSample {
+    fn stalled_after_gap(&self) -> bool {
+        self.gap >= Duration::from_secs(8) && !self.packets_advanced
+    }
+
+    fn needs_recovery(&self, retrying: bool, transport_live: bool) -> bool {
+        retrying || !transport_live || self.stalled_ticks >= 4 || self.stalled_after_gap()
+    }
+}
+
+pub(crate) fn device_row(d: AirPlayDevice) -> DeviceRow {
+    let ip = d.best_ip().map(|ip| ip.to_string()).unwrap_or_else(|| "—".into());
     let kind = d.receiver_kind();
     let path_hint = match kind {
         ReceiverKind::HomePod => "HAP".into(),
@@ -255,6 +334,23 @@ impl Worker {
         let control_pkts = live.map(|s| s.control_pkts_recv).unwrap_or(0);
         let rs = &self.receive_status;
         let snap = UiSnapshot {
+            selected_label: self
+                .selected
+                .and_then(|i| self.devices.get(i))
+                .and_then(|row| self.speakers.get(&row.key()))
+                .map(|p| p.alias.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            capture_ready: self.capture_application.as_ref().is_none_or(|s| !s.is_empty()),
+            scanning: self.scanning,
+            target: self
+                .session
+                .current_device()
+                .filter(|_| self.status == AppStatus::Connected)
+                .cloned()
+                .map(device_row),
+            volume_db: self.volume_db,
+            latency: self.latency,
             status: self.status,
             error_code: self.error_code,
             error_detail: self.error_detail.clone(),
@@ -285,11 +381,7 @@ impl Worker {
             } else {
                 rs.name.clone()
             },
-            receive_port: if rs.port == 0 {
-                self.receive_port
-            } else {
-                rs.port
-            },
+            receive_port: if rs.port == 0 { self.receive_port } else { rs.port },
             receive_airplay_port: rs.airplay_port,
             receive_session_active: rs.session_active,
             receive_rtp_packets: rs.rtp_packets,
@@ -302,7 +394,7 @@ impl Worker {
                 rs.setup_pin.clone()
             },
         };
-        if let Ok(mut g) = self.snapshot_tx.try_lock() {
+        if let Ok(mut g) = self.snapshot_tx.lock() {
             *g = snap;
         }
     }
@@ -330,12 +422,7 @@ impl Worker {
     }
 
     async fn start_receiver(&mut self) {
-        if self
-            .receiver
-            .as_ref()
-            .map(|r| r.is_running())
-            .unwrap_or(false)
-        {
+        if self.receiver.as_ref().map(|r| r.is_running()).unwrap_or(false) {
             return;
         }
         let cfg = ReceiverConfig {
@@ -385,14 +472,19 @@ impl Worker {
 
     async fn discover(&mut self) {
         let (scan, _) = self.begin_discovery();
-        let result = scan.await.unwrap_or_else(|e| Err(anyhow::anyhow!("discovery task: {e}")));
+        let result = scan
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("discovery task: {e}")));
         self.apply_discovery(result);
     }
 
     /// Publish "Discovering" and start the mDNS scan without blocking the worker.
     /// Endpoints are also streamed on the returned receiver as they resolve.
     fn begin_discovery(&mut self) -> (DiscoveryScan, mpsc::UnboundedReceiver<AirPlayDevice>) {
-        self.status = AppStatus::Discovering;
+        self.scanning = true;
+        if self.status != AppStatus::Connected {
+            self.status = AppStatus::Discovering;
+        }
         self.clear_error();
         self.publish();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
@@ -401,44 +493,34 @@ impl Worker {
     }
 
     fn apply_discovery(&mut self, result: anyhow::Result<Vec<AirPlayDevice>>) {
+        self.scanning = false;
+        let live = self.session.is_connected();
+        if live && result.as_ref().map_or(true, |rows| rows.is_empty()) {
+            self.publish();
+            return;
+        }
         match result {
             Ok(list) => {
-                // Prefer previously selected endpoint when re-discovering (multi-device).
-                let prev = self.selected.and_then(|i| self.devices.get(i)).map(|d| {
-                    (
-                        d.device.port,
-                        d.device.best_ip().map(|ip| ip.to_string()),
-                        d.host.clone(),
-                        d.name.clone(),
-                    )
-                });
-
-                self.devices = Arc::new(list.into_iter().map(device_row).collect());
-
+                let previous = self.selected.and_then(|i| self.devices.get(i)).map(DeviceRow::key);
+                let mut rows: Vec<_> = list.into_iter().map(device_row).collect();
+                if live {
+                    if let Some(target) = self.session.current_device().cloned().map(device_row) {
+                        if !rows.iter().any(|d| d.key() == target.key()) {
+                            rows.push(target);
+                        }
+                    }
+                }
+                self.devices = Arc::new(rows);
                 if self.devices.is_empty() {
+                    self.selected = None;
                     self.set_error(ErrorCode::NoDevices, "No AirPlay devices on the network");
                     return;
                 }
-
-                if let Some((port, ip, host, name)) = prev {
-                    self.selected = self
-                        .devices
-                        .iter()
-                        .position(|d| {
-                            d.port == port
-                                && (ip.as_ref().is_some_and(|a| d.ip_display == *a)
-                                    || d.host == host
-                                    || d.name == name)
-                        })
-                        .or(Some(0));
-                } else if self
-                    .selected
-                    .map(|i| i >= self.devices.len())
-                    .unwrap_or(true)
-                {
-                    self.selected = Some(0);
-                }
-
+                self.selected = match previous {
+                    Some(key) => unique_index(&self.devices, &key),
+                    None if !live => Some(0),
+                    None => None,
+                };
                 self.status = if self.session.is_connected() {
                     AppStatus::Connected
                 } else if self.status != AppStatus::Error {
@@ -467,8 +549,8 @@ impl Worker {
         self.user_wants_connected = true;
         self.reconnect_attempts = 0;
         self.next_reconnect_at = None;
-        self.stall_ticks = 0;
-        self.last_packets = 0;
+        self.connection_health = ConnectionHealth::new(std::time::SystemTime::now(), 0);
+        self.recovery_started_at = None;
         self.status = AppStatus::Connecting;
         self.clear_error();
         self.publish();
@@ -491,7 +573,9 @@ impl Worker {
         // (HAP+ChaCha connects but is silent). HomePod must use HAP. Compatible
         // keeps the legacy ladder. Never let a forced HomePod mode break Xbox.
         if let Some(source) = &self.capture_application {
-            if let Err(error) = airplay_windows_capture::applications::validate_application(source, self.capture_application_pid) {
+            if let Err(error) =
+                airplay_windows_capture::applications::validate_application(source, self.capture_application_pid)
+            {
                 self.user_wants_connected = false;
                 self.set_error(ErrorCode::Capture, &format!("Audio source: {error:#}"));
                 return;
@@ -525,10 +609,7 @@ impl Worker {
             }
             (_, ReceiverKind::HomePod) => {
                 if matches!(self.receiver_profile, ReceiverProfile::AirServerFairPlay) {
-                    warn!(
-                        "Receiver mode AirServer ignored for HomePod '{}' — using HAP",
-                        row.name
-                    );
+                    warn!("Receiver mode AirServer ignored for HomePod '{}' — using HAP", row.name);
                 }
                 ReceiverProfile::HomePod
             }
@@ -553,10 +634,11 @@ impl Worker {
             }
         }
 
+        let previous = (self.volume_db, self.latency);
+        (self.volume_db, self.latency) = room_audio(self.speakers.get(&row.key()), previous);
         let vol = if self.muted { -144.0 } else { self.volume_db };
         self.session.set_preferred_volume_db(vol);
-        self.session
-            .set_render_delay_ms(self.latency.render_delay_ms());
+        self.session.set_render_delay_ms(self.latency.render_delay_ms());
         // Main Xbox/AirServer delay knob (PT=84 lag). Was fixed ~1.75 s (iPhone).
         self.session
             .set_classic_sync_latency_samples(self.latency.classic_sync_latency_samples());
@@ -567,17 +649,8 @@ impl Worker {
             self.latency.render_delay_ms()
         );
         let pw = self.airplay_password.trim();
-        self.session.set_airplay_password(if pw.is_empty() {
-            None
-        } else {
-            Some(pw.to_string())
-        });
-        if !pw.is_empty() {
-            info!(
-                "Using speaker password from Settings ({} chars)",
-                pw.chars().count()
-            );
-        }
+        self.session
+            .set_airplay_password(if pw.is_empty() { None } else { Some(pw.to_string()) });
         self.session.set_target_device(row.device.clone());
         self.session.set_send_preamble(true);
         self.session.set_receiver_profile(profile);
@@ -589,11 +662,7 @@ impl Worker {
             self.receiver_profile.label()
         );
 
-        match self
-            .session
-            .connect_to_device(&row.device, self.capture_config())
-            .await
-        {
+        match self.session.connect_to_device(&row.device, self.capture_config()).await {
             Ok(()) => {
                 info!("Connected to {} via {}", row.name, profile.label());
                 static FIRST_CONNECT: std::sync::Once = std::sync::Once::new();
@@ -601,39 +670,35 @@ impl Worker {
                     info!("Startup: first connection at {} ms", crate::ms_since_launch());
                 });
                 self.status = AppStatus::Connected;
+                let pref = self.speakers.entry(row.key()).or_default();
+                pref.name.clone_from(&row.name);
+                pref.volume_db = Some(self.volume_db);
+                pref.latency = Some(self.latency);
                 self.connected_name = Some(row.name.clone());
                 self.connected_ip = Some(row.ip_display.clone());
                 self.connected_port = Some(row.port);
                 self.reconnect_attempts = 0;
                 self.next_reconnect_at = None;
-                self.stall_ticks = 0;
                 self.last_media_fp.clear();
                 self.now_playing_title = None;
                 self.now_playing_artist = None;
                 self.now_playing_art = None;
                 self.media_tick = 0;
-                self.last_packets = self
-                    .session
-                    .live_sender_stats()
-                    .map(|s| s.packets_sent)
-                    .unwrap_or(0);
-                self.last_pkt_sample = self.last_packets;
                 self.clear_error();
                 toast::show_connected(&row.name);
                 // Reverse DACP for Xbox AirServer media buttons.
                 self.start_dacp_if_possible().await;
                 // Push whatever Windows is playing right now (title + art).
                 self.push_now_playing_if_changed().await;
+                self.reset_connection_health();
                 self.publish();
             }
             Err(e) => {
+                (self.volume_db, self.latency) = previous;
                 error!("Connect failed: {e}");
                 let mut msg = e.to_string();
-                if msg.contains("FairPlay") || msg.contains("fairplay") || msg.contains("fp-setup")
-                {
-                    msg.push_str(
-                        " — Ensure fairplay_sap.exe is next to HomeCast.exe and AirServer is running.",
-                    );
+                if msg.contains("FairPlay") || msg.contains("fairplay") || msg.contains("fp-setup") {
+                    msg.push_str(" — Ensure fairplay_sap.exe is next to HomeCast.exe and AirServer is running.");
                 }
                 self.connected_name = None;
                 self.connected_ip = None;
@@ -649,7 +714,8 @@ impl Worker {
         self.user_wants_connected = false;
         self.reconnect_attempts = 0;
         self.next_reconnect_at = None;
-        self.stall_ticks = 0;
+        self.connection_health = ConnectionHealth::new(std::time::SystemTime::now(), 0);
+        self.recovery_started_at = None;
         self.last_media_fp.clear();
         self.now_playing_title = None;
         self.now_playing_artist = None;
@@ -689,7 +755,9 @@ impl Worker {
         }
         // Reverse DACP currently uses global media commands. In app mode only the
         // explicitly selected SMTC session may be controlled from HomeCast.
-        if self.capture_application.is_some() { return; }
+        if self.capture_application.is_some() {
+            return;
+        }
         let Some((active_remote, _dacp_id)) = self.session.remote_control_tokens().await else {
             warn!("No Active-Remote token — Xbox media buttons unavailable");
             return;
@@ -761,19 +829,23 @@ impl Worker {
             title,
             art.map(|a| a.len()).unwrap_or(0)
         );
-        self.session
-            .update_now_playing(&title, &artist, &album, art)
-            .await;
+        self.session.update_now_playing(&title, &artist, &album, art).await;
+    }
+
+    fn reset_connection_health(&mut self) {
+        let packets = self.session.live_sender_stats().map(|s| s.packets_sent).unwrap_or(0);
+        self.connection_health = ConnectionHealth::new(std::time::SystemTime::now(), packets);
+        self.last_pkt_sample = packets;
+        self.pkt_rate_ema = 0.0;
+        self.recovery_started_at = None;
     }
 
     /// Detect failed transport before optional metadata work, then retry recovery.
     async fn health_tick(&mut self) {
         let now = std::time::SystemTime::now();
-        let resumed = self
-            .last_health_wall
-            .and_then(|prev| now.duration_since(prev).ok())
-            .is_some_and(|gap| gap >= Duration::from_secs(8));
-        self.last_health_wall = Some(now);
+        let live_stats = self.session.live_sender_stats();
+        let packets = live_stats.map(|s| s.packets_sent).unwrap_or(0);
+        let health = self.connection_health.sample(now, packets);
         if let Some(stats) = self.session.live_sender_stats() {
             let delta = stats.packets_sent.saturating_sub(self.last_pkt_sample);
             self.last_pkt_sample = stats.packets_sent;
@@ -791,7 +863,10 @@ impl Worker {
         let transport_live = self.session.is_transport_live();
         if !transport_live {
             if let Some(source) = &self.capture_application {
-                if let Err(error) = airplay_windows_capture::applications::validate_application(source, self.capture_application_pid) {
+                if let Err(error) = airplay_windows_capture::applications::validate_application(
+                    source,
+                    self.capture_application_pid,
+                ) {
                     self.session.stop();
                     self.user_wants_connected = false;
                     self.now_playing_title = None;
@@ -803,18 +878,7 @@ impl Worker {
                 }
             }
         }
-        let packets = self
-            .session
-            .live_sender_stats()
-            .map(|stats| stats.packets_sent)
-            .unwrap_or(0);
-        if packets == self.last_packets {
-            self.stall_ticks = self.stall_ticks.saturating_add(1);
-        } else {
-            self.stall_ticks = 0;
-            self.last_packets = packets;
-        }
-        let needs_recovery = retrying || !transport_live || self.stall_ticks >= 4 || resumed;
+        let needs_recovery = health.needs_recovery(retrying, transport_live);
         if !needs_recovery {
             self.media_tick = self.media_tick.wrapping_add(1);
             if self.media_tick % 2 == 0 {
@@ -824,7 +888,30 @@ impl Worker {
             return;
         }
         if !retrying {
-            warn!("Health: session lost: transport_live={transport_live}, packets={packets}, stalled_ticks={}, resumed={resumed}", self.stall_ticks);
+            self.recovery_started_at.get_or_insert_with(std::time::Instant::now);
+            let keepalive_ok = self.session.keepalive_ok();
+            let reason = if !keepalive_ok {
+                "keepalive_failed"
+            } else if !transport_live {
+                "transport_unavailable"
+            } else if health.stalled_after_gap() {
+                "sender_stalled_after_health_gap"
+            } else {
+                "sender_stalled"
+            };
+            warn!(
+                reason,
+                transport_live,
+                keepalive_ok,
+                session_connected = self.session.is_connected(),
+                packets,
+                packets_advanced = health.packets_advanced,
+                health_gap_ms = health.gap.as_millis() as u64,
+                stalled_ticks = health.stalled_ticks,
+                underruns = live_stats.map(|s| s.underruns).unwrap_or(0),
+                control_packets = live_stats.map(|s| s.control_pkts_recv).unwrap_or(0),
+                "Health: session lost"
+            );
         }
         if !self.auto_reconnect {
             self.session.stop();
@@ -846,6 +933,7 @@ impl Worker {
 
     async fn recover_connection(&mut self) {
         const MAX_RECONNECT: u32 = 5;
+        let attempt_started = std::time::Instant::now();
         self.reconnect_attempts += 1;
         let attempt = self.reconnect_attempts;
         self.status = AppStatus::Connecting;
@@ -866,6 +954,7 @@ impl Worker {
         };
         // Refresh mDNS without selecting some other speaker if the original is absent.
         let mut target = previous.clone();
+        let discovery_started = std::time::Instant::now();
         match discover_airplay_devices_async(Duration::from_secs(4)).await {
             Ok(devices) => {
                 self.devices = Arc::new(devices.into_iter().map(device_row).collect());
@@ -876,13 +965,16 @@ impl Worker {
             }
             Err(error) => warn!("Recovery discovery failed; retrying previous receiver: {error}"),
         }
-        match self
-            .session
-            .connect_to_device(&target, self.capture_config())
-            .await
-        {
+        let discovery_ms = discovery_started.elapsed().as_millis() as u64;
+        let connect_started = std::time::Instant::now();
+        match self.session.connect_to_device(&target, self.capture_config()).await {
             Ok(()) => {
                 info!(
+                    attempt,
+                    discovery_ms,
+                    connect_ms = connect_started.elapsed().as_millis() as u64,
+                    attempt_ms = attempt_started.elapsed().as_millis() as u64,
+                    outage_ms = self.recovery_started_at.map(|t| t.elapsed().as_millis() as u64),
                     "Auto-reconnect succeeded: {} at {:?}:{}",
                     target.name,
                     target.best_ip(),
@@ -894,20 +986,21 @@ impl Worker {
                 self.connected_port = Some(target.port);
                 self.reconnect_attempts = 0;
                 self.next_reconnect_at = None;
-                self.stall_ticks = 0;
-                self.last_packets = self
-                    .session
-                    .live_sender_stats()
-                    .map(|stats| stats.packets_sent)
-                    .unwrap_or(0);
-                self.last_pkt_sample = self.last_packets;
                 self.last_media_fp.clear();
                 self.clear_error();
                 self.publish();
                 self.start_dacp_if_possible().await;
+                self.reset_connection_health();
             }
             Err(error) => {
-                warn!("Auto-reconnect attempt {attempt} failed: {error}");
+                warn!(
+                    attempt,
+                    discovery_ms,
+                    connect_ms = connect_started.elapsed().as_millis() as u64,
+                    attempt_ms = attempt_started.elapsed().as_millis() as u64,
+                    outage_ms = self.recovery_started_at.map(|t| t.elapsed().as_millis() as u64),
+                    "Auto-reconnect attempt {attempt} failed: {error:#}"
+                );
                 if attempt >= MAX_RECONNECT {
                     self.user_wants_connected = false;
                     self.set_error(ErrorCode::Network, format!("Connection lost after {MAX_RECONNECT} recovery attempts: {error}. Click Connect to retry."));
@@ -923,10 +1016,11 @@ impl Worker {
     }
 
     async fn apply_volume(&mut self) {
+        let db = if self.muted { -144.0 } else { self.volume_db };
+        self.session.set_preferred_volume_db(db);
         if !self.session.is_connected() {
             return;
         }
-        let db = if self.muted { -144.0 } else { self.volume_db };
         if let Err(e) = self.session.set_volume(db).await {
             warn!("set_volume failed: {e}");
         }
@@ -941,33 +1035,7 @@ impl Worker {
             self.discover().await;
         }
 
-        // Multi-device: prefer IP+port, then host, then name.
-        let idx = self
-            .devices
-            .iter()
-            .position(|d| {
-                if let (Some(ip), Some(port)) =
-                    (settings.last_device_ip.as_ref(), settings.last_device_port)
-                {
-                    if d.ip_display == *ip && d.port == port {
-                        return true;
-                    }
-                }
-                false
-            })
-            .or_else(|| {
-                settings
-                    .last_device_host
-                    .as_ref()
-                    .and_then(|host| self.devices.iter().position(|d| &d.host == host))
-            })
-            .or_else(|| {
-                settings
-                    .last_device_name
-                    .as_ref()
-                    .and_then(|name| self.devices.iter().position(|d| &d.name == name))
-            });
-
+        let idx = saved_index(settings, &self.devices);
         if let Some(idx) = idx {
             self.auto_connect_to(idx, settings).await;
         } else {
@@ -977,15 +1045,37 @@ impl Worker {
 
     async fn auto_connect_to(&mut self, idx: usize, settings: &Settings) {
         self.selected = Some(idx);
-        self.volume_db = settings.volume_db;
-        self.muted = settings.muted;
-        self.latency = settings.latency_profile;
         info!(
             "Auto-connect to '{}' (ip={:?} port={:?})",
             self.devices[idx].name, settings.last_device_ip, settings.last_device_port
         );
         self.connect_selected().await;
     }
+}
+
+fn room_audio(pref: Option<&crate::settings::Speaker>, current: (f32, LatencyProfile)) -> (f32, LatencyProfile) {
+    let volume = pref.and_then(|p| p.volume_db).unwrap_or(current.0).clamp(-144.0, 0.0);
+    let latency = pref.and_then(|p| p.latency).unwrap_or(current.1);
+    (volume, latency)
+}
+
+#[test]
+fn switching_back_restores_volume_and_latency() {
+    let bedroom = crate::settings::Speaker {
+        volume_db: Some(-12.0),
+        latency: Some(LatencyProfile::Stable),
+        ..Default::default()
+    };
+    let kitchen = crate::settings::Speaker {
+        volume_db: Some(-18.0),
+        latency: Some(LatencyProfile::Low),
+        ..Default::default()
+    };
+    let a = room_audio(Some(&bedroom), (0.0, LatencyProfile::Normal));
+    let b = room_audio(Some(&kitchen), a);
+    assert_eq!(b, (-18.0, LatencyProfile::Low));
+    assert_eq!(room_audio(Some(&bedroom), b), (-12.0, LatencyProfile::Stable));
+    assert_eq!(room_audio(None, b), b);
 }
 
 fn wants_auto_connect(settings: &Settings) -> bool {
@@ -999,10 +1089,28 @@ fn wants_auto_connect(settings: &Settings) -> bool {
 /// safe to connect before the scan finishes: host/name matches may still be
 /// replaced by a better endpoint for the same receiver once results merge.
 fn is_saved_endpoint(settings: &Settings, row: &DeviceRow) -> bool {
-    matches!(
-        (settings.last_device_ip.as_deref(), settings.last_device_port),
-        (Some(ip), Some(port)) if row.ip_display == ip && row.port == port
-    )
+    settings.last_device_host.as_ref().is_none_or(|host| host == &row.host)
+        && settings.last_device_name.as_ref().is_none_or(|name| name == &row.name)
+        && matches!(
+            (settings.last_device_ip.as_deref(), settings.last_device_port),
+            (Some(ip), Some(port)) if row.ip_display == ip && row.port == port
+        )
+}
+
+fn saved_index(s: &Settings, rows: &[DeviceRow]) -> Option<usize> {
+    let mut matches = rows.iter().enumerate().filter(|(_, row)| {
+        s.last_device_name.as_ref().is_none_or(|name| name == &row.name)
+            && s.last_device_port.is_none_or(|port| port == row.port)
+            && match s.last_device_host.as_deref().filter(|h| !h.is_empty()) {
+                Some(host) => host == row.host,
+                None => s
+                    .last_device_ip
+                    .as_ref()
+                    .map_or(s.last_device_name.is_some(), |ip| ip == &row.ip_display),
+            }
+    });
+    let (i, _) = matches.next()?;
+    matches.next().is_none().then_some(i)
 }
 
 type DiscoveryScan = tokio::task::JoinHandle<anyhow::Result<Vec<AirPlayDevice>>>;
@@ -1015,6 +1123,57 @@ fn recovery_can_run(status: AppStatus, attempts: u32) -> bool {
 mod recovery_tests {
     use super::*;
 
+    #[test]
+    fn slow_successful_reconnect_does_not_disconnect_its_new_sender() {
+        let before = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let completed = before + Duration::from_secs(37);
+        let mut health = ConnectionHealth::new(before, 188_980);
+        // The old connection's baseline would mistake a long recovery for resume.
+        assert!(health.sample(completed, 2).needs_recovery(false, true));
+        // Both initial connect and automatic recovery install this new baseline.
+        health = ConnectionHealth::new(completed, 2);
+        let next = health.sample(completed + Duration::from_millis(1), 2);
+        assert!(!next.needs_recovery(false, true));
+        assert_eq!(next.stalled_ticks, 1);
+        assert!(!health
+            .sample(completed + Duration::from_secs(2), 252)
+            .needs_recovery(false, true));
+    }
+
+    #[test]
+    fn delayed_health_poll_preserves_a_live_advancing_sender() {
+        let now = std::time::SystemTime::UNIX_EPOCH;
+        let mut health = ConnectionHealth::new(now, 100);
+        let sample = health.sample(now + Duration::from_secs(20), 2600);
+        assert!(!sample.needs_recovery(false, true));
+        // Actual loss of the control/capture transport still requires recovery.
+        assert!(sample.needs_recovery(false, false));
+        assert!(sample.needs_recovery(true, true));
+    }
+
+    #[test]
+    fn health_still_detects_stalls_and_resume_without_packet_progress() {
+        let now = std::time::SystemTime::UNIX_EPOCH;
+        let mut health = ConnectionHealth::new(now, 100);
+        for tick in 1..=4 {
+            let sample = health.sample(now + Duration::from_secs(tick * 2), 100);
+            assert_eq!(sample.needs_recovery(false, true), tick == 4);
+        }
+        let mut health = ConnectionHealth::new(now, 100);
+        assert!(health
+            .sample(now + Duration::from_secs(30), 100)
+            .needs_recovery(false, true));
+    }
+
+    #[test]
+    fn backwards_wall_clock_does_not_disconnect_a_live_sender() {
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let mut health = ConnectionHealth::new(now, 100);
+        let sample = health.sample(now - Duration::from_secs(30), 101);
+        assert_eq!(sample.gap, Duration::ZERO);
+        assert!(!sample.needs_recovery(false, true));
+    }
+
     fn device(name: &str, host: &str, ip: &str) -> AirPlayDevice {
         AirPlayDevice {
             name: name.into(),
@@ -1025,6 +1184,26 @@ mod recovery_tests {
             txt_records: vec![],
             service_type: "_airplay._tcp.local.".into(),
         }
+    }
+
+    #[test]
+    fn room_selection_survives_reordering_and_rejects_stale_endpoints() {
+        let a = device_row(device("Bedroom", "a.local.", "192.168.1.2"));
+        let b = device_row(device("Bedroom", "b.local.", "192.168.1.3"));
+        let rows = [b.clone(), a.clone()];
+        assert_eq!(unique_index(&rows, &a.key()), Some(1));
+        assert_eq!(unique_index(&rows[..1], &a.key()), None);
+        let mut s = Settings {
+            last_device_name: Some(a.name.clone()),
+            ..Default::default()
+        };
+        assert_eq!(saved_index(&s, &rows), None);
+        s.last_device_host = Some(a.host.clone());
+        s.last_device_ip = Some(b.ip_display.clone());
+        s.last_device_port = Some(b.port);
+        assert!(!is_saved_endpoint(&s, &b));
+        assert_eq!(saved_index(&s, &rows), Some(1));
+        assert_eq!(saved_index(&s, &rows[..1]), None);
     }
 
     #[test]
@@ -1087,9 +1266,7 @@ mod recovery_tests {
 fn recovery_device_index(devices: &[DeviceRow], previous: &AirPlayDevice) -> Option<usize> {
     devices
         .iter()
-        .position(|row| {
-            !previous.host.is_empty() && row.host == previous.host && row.port == previous.port
-        })
+        .position(|row| !previous.host.is_empty() && row.host == previous.host && row.port == previous.port)
         .or_else(|| {
             let mut matches = devices
                 .iter()
@@ -1133,10 +1310,7 @@ impl BackendHandle {
     }
 
     pub fn snapshot(&self) -> UiSnapshot {
-        self.snapshot
-            .try_lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1148,6 +1322,7 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
 
     runtime.spawn(async move {
         let mut worker = Worker {
+            scanning: false, speakers: initial.speakers.clone(),
             session: AirPlaySession::new(SenderConfig::default()),
             devices: Arc::default(),
             selected: None,
@@ -1163,8 +1338,8 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
             user_wants_connected: false,
             reconnect_attempts: 0,
             next_reconnect_at: None,
-            last_packets: 0,
-            stall_ticks: 0,
+            connection_health: ConnectionHealth::new(std::time::SystemTime::now(), 0),
+            recovery_started_at: None,
             last_pkt_sample: 0,
             pkt_rate_ema: 0.0,
             last_media_fp: String::new(),
@@ -1185,7 +1360,6 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
             capture_device: initial.capture_device.clone(),
             capture_application: initial.capture_application.clone(),
             capture_application_pid: initial.capture_application_pid,
-            last_health_wall: Some(std::time::SystemTime::now()),
             snapshot_tx,
         };
         worker.session.set_preferred_volume_db(initial.effective_volume_db());
@@ -1217,9 +1391,6 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
         let mut auto_connect_pending = wants_auto_connect(&initial);
         // Watch endpoints as they resolve while an early auto-connect is possible.
         let mut found_rx = auto_connect_pending.then_some(found_rx);
-        // Select/Connect need the device list, so hold them until the scan lands.
-        let mut deferred: Vec<Command> = Vec::new();
-
         let mut health = tokio::time::interval(Duration::from_secs(2));
         health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Skip the immediate first tick.
@@ -1250,37 +1421,29 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                     if std::mem::take(&mut auto_connect_pending) {
                         worker.auto_connect(&initial).await;
                     }
-                    for cmd in std::mem::take(&mut deferred) {
-                        match cmd {
-                            Command::Select(i) => {
-                                if i < worker.devices.len() {
-                                    worker.selected = Some(i);
-                                    worker.publish();
-                                }
-                            }
-                            Command::Connect => worker.connect_selected().await,
-                            _ => {}
-                        }
-                    }
                 }
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break; };
                     match cmd {
-                        cmd @ (Command::Select(_) | Command::Connect) if scan.is_some() => {
-                            deferred.push(cmd);
-                        }
                         Command::Discover => {
                             if scan.is_none() {
                                 scan = Some(worker.begin_discovery().0);
                             }
                         }
-                        Command::Select(i) => {
-                            if i < worker.devices.len() {
+                        Command::Select(key) => {
+                            auto_connect_pending = false;
+                            found_rx = None;
+                            worker.selected = unique_index(&worker.devices, &key);
+                            worker.publish();
+                        }
+                        Command::Connect(key) => {
+                            auto_connect_pending = false;
+                            found_rx = None;
+                            if let Some(i) = unique_index(&worker.devices, &key) {
                                 worker.selected = Some(i);
-                                worker.publish();
+                                worker.connect_selected().await;
                             }
                         }
-                        Command::Connect => worker.connect_selected().await,
                         Command::Disconnect => worker.disconnect().await,
                         Command::MediaControl(cmd) => {
                             // Run on blocking pool (WinRT SMTC).
@@ -1291,9 +1454,12 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                             })
                             .await;
                         }
+                        Command::SpeakerPreferences(prefs) => { worker.speakers = prefs; worker.publish(); }
                         Command::SetVolumeDb(db) => {
                             worker.volume_db = db.clamp(-144.0, 0.0);
-                            worker.session.set_preferred_volume_db(worker.volume_db);
+                            if let Some(row) = worker.session.current_device().filter(|_| worker.status == AppStatus::Connected).cloned().map(device_row) {
+                                worker.speakers.entry(row.key()).or_default().volume_db = Some(worker.volume_db);
+                            }
                             worker.apply_volume().await;
                             worker.publish();
                         }
@@ -1304,6 +1470,9 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                         }
                         Command::SetLatency(p) => {
                             worker.latency = p;
+                            if let Some(row) = worker.session.current_device().filter(|_| worker.status == AppStatus::Connected).cloned().map(device_row) {
+                                worker.speakers.entry(row.key()).or_default().latency = Some(worker.latency);
+                            }
                             worker
                                 .session
                                 .set_render_delay_ms(p.render_delay_ms());
@@ -1319,6 +1488,7 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                             worker.publish();
                         }
                         Command::ApplySettings(s) => {
+                            worker.speakers = s.speakers.clone();
                             worker.volume_db = s.volume_db;
                             worker.muted = s.muted;
                             worker.latency = s.latency_profile;
@@ -1380,6 +1550,9 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                                 s.latency_profile.classic_sync_latency_samples(),
                             );
                             // Receiver name/port apply on next start.
+                            if worker.receive_name != s.receive_name && s.receive_enabled {
+                                worker.stop_receiver().await;
+                            }
                             worker.receive_name = s.receive_name.clone();
                             worker.receive_port = s.receive_port;
                             let want_rx = s.receive_enabled;
@@ -1396,7 +1569,8 @@ pub fn spawn_backend(runtime: &tokio::runtime::Handle, initial: Settings) -> Bac
                             worker.apply_volume().await;
                             worker.publish();
                         }
-                        Command::SetReceiveEnabled(on) => {
+                        Command::SetReceiveEnabled(on, name) => {
+                            worker.receive_name = name;
                             if on {
                                 worker.start_receiver().await;
                             } else {

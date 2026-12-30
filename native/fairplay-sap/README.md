@@ -11,7 +11,7 @@ Requires [Go 1.22+](https://go.dev/dl/) on your PATH (the checked-in `fairplay_s
 ```powershell
 $env:CGO_ENABLED = "0"
 cd native\fairplay-sap
-go build -o fairplay_sap.exe .
+go build -trimpath -ldflags="-s -w -buildid=" -o fairplay_sap.exe .
 copy fairplay_sap.exe ..\..\target\release\
 ```
 

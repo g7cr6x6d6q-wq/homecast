@@ -7,7 +7,6 @@
 //! - Create the tray *after* the window exists (Windows tray needs a live message loop)
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Mutex, OnceLock};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -23,8 +22,6 @@ use crate::backend::{BackendHandle, Command};
 #[derive(Debug, Clone)]
 pub enum TrayMsg {
     ShowWindow,
-    Connect,
-    Disconnect,
     Quit,
 }
 
@@ -54,32 +51,19 @@ pub fn request_quit() {
     QUIT_REQUESTED.store(true, Ordering::SeqCst);
     push(TrayMsg::Quit);
 
-    if let Some(be) = BACKEND.get() {
-        be.shutdown_blocking(std::time::Duration::from_millis(1500));
-    }
     if let Some(hwnd) = hwnd() {
+        // Wake a hidden eframe window so the usual exit path saves settings
+        // and tears down the session exactly once.
         unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
-    std::process::exit(0);
 }
 
 fn push(msg: TrayMsg) {
     if let Ok(mut g) = PENDING.lock() {
         g.push(msg);
-    }
-}
-
-fn send_backend(cmd: Command) {
-    if let Some(be) = BACKEND.get() {
-        be.send(cmd);
-    } else {
-        push(match cmd {
-            Command::Connect => TrayMsg::Connect,
-            Command::Disconnect => TrayMsg::Disconnect,
-            _ => return,
-        });
     }
 }
 
@@ -115,18 +99,55 @@ pub fn native_hide_window() {
 
 pub struct TrayHandle {
     _tray: TrayIcon,
-    /// Legacy channel (also mirrored into PENDING for reliability)
-    pub rx: Receiver<TrayMsg>,
     _show: MenuItem,
     _connect: MenuItem,
     _disconnect: MenuItem,
     _quit: MenuItem,
 }
 
+// The native Windows menu opens immediately after the right-button event,
+// even when the hidden egui window isn't rendering. Refresh it on that thread.
+thread_local! {
+    static ACTIONS: std::cell::OnceCell<(MenuItem, MenuItem)> = const { std::cell::OnceCell::new() };
+    static MENU_TARGET: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn menu_actions(snap: &crate::backend::UiSnapshot) -> (String, Option<String>, bool) {
+    use crate::backend::AppStatus;
+    let live = snap.status == AppStatus::Connected;
+    let Some(row) = snap.selected.and_then(|i| snap.devices.get(i)) else {
+        return ("Connect".into(), None, live);
+    };
+    let enabled = !matches!(snap.status, AppStatus::Connecting | AppStatus::Discovering)
+        && snap.capture_ready
+        && (!live || snap.target.as_ref().is_none_or(|d| d.key() != row.key()));
+    let text = format!(
+        "{} {}",
+        if live { "Switch to" } else { "Connect to" },
+        snap.selected_label.as_deref().unwrap_or(&row.name).replace('&', "&&")
+    );
+    (text, enabled.then(|| row.key()), live)
+}
+
+fn refresh_menu() {
+    if let Some(be) = BACKEND.get() {
+        let (text, key, live) = menu_actions(&be.snapshot());
+        ACTIONS.with(|items| {
+            if let Some((connect, disconnect)) = items.get() {
+                connect.set_text(text);
+                connect.set_enabled(key.is_some());
+                disconnect.set_enabled(live);
+                MENU_TARGET.replace(key);
+            }
+        });
+    }
+}
+
 fn make_icon() -> Icon {
     let image = image::load_from_memory(crate::branding::PNG)
         .expect("embedded HomeCast icon")
-        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3).to_rgba8();
+        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
     Icon::from_rgba(image.into_raw(), 32, 32).expect("icon")
 }
 
@@ -152,33 +173,40 @@ pub fn spawn_tray() -> Result<TrayHandle, String> {
     let disconnect_id = disconnect.id().clone();
     let quit_id = quit.id().clone();
 
-    let (tx, rx) = mpsc::channel::<TrayMsg>();
+    ACTIONS.with(|items| {
+        let _ = items.set((connect.clone(), disconnect.clone()));
+    });
 
     // Handlers run on the tray/menu thread — must not depend on egui update().
     {
-        let tx = tx.clone();
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
             if ev.id == show_id {
                 native_show_window();
-                let _ = tx.send(TrayMsg::ShowWindow);
             } else if ev.id == connect_id {
-                send_backend(Command::Connect);
-                let _ = tx.send(TrayMsg::Connect);
+                if let (Some(be), Some(key)) = (BACKEND.get(), MENU_TARGET.take()) {
+                    if menu_actions(&be.snapshot()).1.as_ref() == Some(&key) {
+                        be.send(Command::Connect(key));
+                    }
+                }
             } else if ev.id == disconnect_id {
-                send_backend(Command::Disconnect);
-                let _ = tx.send(TrayMsg::Disconnect);
+                if let Some(be) = BACKEND.get() {
+                    be.send(Command::Disconnect);
+                }
             } else if ev.id == quit_id {
-                let _ = tx.send(TrayMsg::Quit);
                 request_quit();
             }
         }));
     }
 
     {
-        let tx = tx.clone();
         TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
             // Left click → show window (right-click opens the menu with full options)
             match ev {
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Down,
+                    ..
+                } => refresh_menu(),
                 TrayIconEvent::Click {
                     button: MouseButton::Left,
                     button_state: MouseButtonState::Up,
@@ -189,7 +217,6 @@ pub fn spawn_tray() -> Result<TrayHandle, String> {
                     ..
                 } => {
                     native_show_window();
-                    let _ = tx.send(TrayMsg::ShowWindow);
                 }
                 _ => {}
             }
@@ -198,6 +225,7 @@ pub fn spawn_tray() -> Result<TrayHandle, String> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("HomeCast — right-click for menu")
         .with_icon(make_icon())
         .build()
@@ -205,10 +233,43 @@ pub fn spawn_tray() -> Result<TrayHandle, String> {
 
     Ok(TrayHandle {
         _tray: tray,
-        rx,
         _show: show,
         _connect: connect,
         _disconnect: disconnect,
         _quit: quit,
     })
+}
+
+#[test]
+fn tray_tracks_live_and_pending_destinations() {
+    use crate::backend::{AppStatus, UiSnapshot};
+    let mut s = UiSnapshot::default();
+    assert_eq!(menu_actions(&s), ("Connect".into(), None, false));
+    s.status = AppStatus::Connected;
+    s.scanning = true;
+    assert!(menu_actions(&s).2);
+    let mut row = crate::backend::device_row(airplay_sender_core::AirPlayDevice {
+        name: "Office".into(),
+        host: "office.local.".into(),
+        port: 7000,
+        addresses: vec![],
+        model: None,
+        txt_records: vec![],
+        service_type: String::new(),
+    });
+    s.selected = Some(0);
+    s.devices = std::sync::Arc::new(vec![row.clone()]);
+    s.target = Some(row.clone());
+    assert!(menu_actions(&s).1.is_none());
+    row.host = "other.local.".into();
+    s.target = Some(row);
+    assert_eq!(
+        menu_actions(&s),
+        ("Switch to Office".into(), Some("office.local:7000".into()), true)
+    );
+    s.status = AppStatus::Disconnected;
+    assert_eq!(
+        menu_actions(&s),
+        ("Connect to Office".into(), Some("office.local:7000".into()), false)
+    );
 }

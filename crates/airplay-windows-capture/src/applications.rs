@@ -230,7 +230,8 @@ pub(crate) fn resolve_application(
                 .then_some(pid)
         })
         .collect();
-    let pid = if let Some(pid) = preferred_pid.filter(|pid| roots.contains(pid)) {
+    let pid = if let Some(pid) = preferred_pid {
+        anyhow::ensure!(roots.contains(&pid), "Selected audio app closed. Choose a running instance in Settings > Capture.");
         pid
     } else {
         anyhow::ensure!(

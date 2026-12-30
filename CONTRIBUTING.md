@@ -1,6 +1,6 @@
-# Contributing to airplay-sender
+# Contributing to HomeCast
 
-This is currently a personal low-latency AirPlay sender project for the author's use (Windows → HomePod).
+HomeCast is a Windows app for sending and receiving AirPlay audio.
 
 ## Philosophy
 

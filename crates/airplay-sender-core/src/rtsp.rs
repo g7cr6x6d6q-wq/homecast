@@ -28,6 +28,19 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket};
 use tracing::{debug, info, warn};
 
+const CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn connect_with_deadline(
+    addr: SocketAddr,
+    deadline: Duration,
+    connect: impl std::future::Future<Output = std::io::Result<TcpStream>>,
+) -> Result<TcpStream> {
+    match tokio::time::timeout(deadline, connect).await {
+        Ok(result) => result.with_context(|| format!("Failed to connect to AirPlay receiver at {addr}")),
+        Err(_) => anyhow::bail!("RTSP TCP connect timed out after {deadline:?} at {addr}"),
+    }
+}
+
 /// Represents an active RTSP session with an AirPlay receiver.
 pub struct RtspSession {
     addr: SocketAddr,
@@ -333,11 +346,19 @@ impl RtspSession {
 
     /// Connect to the receiver over TCP.
     pub async fn connect(&mut self) -> Result<()> {
-        let stream = TcpStream::connect(self.addr)
-            .await
-            .with_context(|| format!("Failed to connect to AirPlay receiver at {}", self.addr))?;
-
-        info!("Connected to AirPlay receiver at {}", self.addr);
+        let started = std::time::Instant::now();
+        info!(receiver = %self.addr, timeout_ms = CONTROL_CONNECT_TIMEOUT.as_millis() as u64,
+            "RTSP TCP connect started");
+        let stream = match connect_with_deadline(self.addr, CONTROL_CONNECT_TIMEOUT, TcpStream::connect(self.addr)).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                warn!(receiver = %self.addr, elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %format!("{error:#}"), "RTSP TCP connect failed");
+                return Err(error);
+            }
+        };
+        info!(elapsed_ms = started.elapsed().as_millis() as u64,
+            "Connected to AirPlay receiver at {}", self.addr);
         self.stream = Some(stream);
         Ok(())
     }
@@ -3937,6 +3958,38 @@ async fn start_logging_ntp_server(
 #[cfg(test)]
 mod control_timeout_tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn unresponsive_tcp_connect_stops_at_the_configured_deadline() {
+        let addr = "192.0.2.1:7000".parse().unwrap();
+        let started = tokio::time::Instant::now();
+        // Model an OS connect that never finishes, without contacting a network.
+        let error = connect_with_deadline(addr, CONTROL_CONNECT_TIMEOUT, std::future::pending())
+            .await.unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let message = error.to_string();
+        assert!(message.contains("TCP connect timed out after 5s"), "{message}");
+        assert!(message.contains("192.0.2.1:7000"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_failure_preserves_the_underlying_socket_error() {
+        let addr = "127.0.0.1:7000".parse().unwrap();
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let error = connect_with_deadline(addr, CONTROL_CONNECT_TIMEOUT, std::future::ready(Err(refused)))
+            .await.unwrap_err();
+        assert_eq!(error.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(error.to_string().contains("127.0.0.1:7000"));
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_accepts_a_responsive_receiver() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut session = RtspSession::new(listener.local_addr().unwrap());
+        session.connect().await.unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        assert!(session.stream.is_some());
+    }
 
     async fn receiver(response: &[u8], encrypted: bool) -> (RtspSession, TcpStream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

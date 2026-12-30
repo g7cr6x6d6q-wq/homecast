@@ -173,13 +173,13 @@ fn create_shortcut(lnk: &std::path::Path, exe: &std::path::Path, work: &std::pat
     let exe = wide(exe);
     let work = wide(work);
     let lnk = wide(lnk);
-    let icon = wide(&crate::branding::icon_path()?);
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(PCWSTR(exe.as_ptr()))?;
         link.SetWorkingDirectory(PCWSTR(work.as_ptr()))?;
         link.SetDescription(w!("HomeCast — PC audio to AirPlay"))?;
-        link.SetIconLocation(PCWSTR(icon.as_ptr()), 0)?;
+        // build.rs embeds homecast.ico as the exe's first icon resource.
+        link.SetIconLocation(PCWSTR(exe.as_ptr()), 0)?;
         let store: IPropertyStore = link.cast()?;
         let key = windows::Win32::Foundation::PROPERTYKEY {
             fmtid: windows::core::GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid: 5,

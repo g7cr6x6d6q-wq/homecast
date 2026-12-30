@@ -219,6 +219,7 @@ pub struct AirPlaySession {
 
     /// Preferred HomePod volume in dB (0 = full, -144 = mute). Applied on connect.
     preferred_volume_db: f32,
+    has_volume_preference: bool,
 
     /// RTP render delay in ms (latency profile). Applied when starting the sender.
     render_delay_ms: u64,
@@ -265,6 +266,7 @@ impl AirPlaySession {
             send_preamble: true,
             airplay_password: None,
             preferred_volume_db: -12.0,
+            has_volume_preference: false,
             render_delay_ms: 120,
             classic_sync_latency_samples: crate::rtp::CLASSIC_RAOP_SYNC_LATENCY_DEFAULT,
             receiver_profile: ReceiverProfile::Auto,
@@ -980,24 +982,17 @@ impl AirPlaySession {
             tracing::info!("RTP encryption OFF (clear ALAC trial)");
         }
 
-        // Bring-up volume (0 dB). Classic already set 0 dB after RECORD; set again OK.
-        let volume_db: f32 = if attempt.fairplay_raop
+        // An explicit room preference (including mute) takes precedence over
+        // the classic startup default before the sender starts.
+        let classic_volume = attempt.fairplay_raop
             || attempt.aes_raop
             || rtsp.is_classic_raop_session()
-            || matches!(device.receiver_kind(), ReceiverKind::AirServer)
-        {
-            // iPhone gold uses -20 dB after RECORD (not 0.0).
-            std::env::var("AIRPLAY_VOLUME_DB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(-20.0)
-        } else {
-            std::env::var("AIRPLAY_VOLUME_DB")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(self.preferred_volume_db)
-        }
-        .clamp(-144.0_f32, 0.0_f32);
+            || matches!(device.receiver_kind(), ReceiverKind::AirServer);
+        let volume_db = std::env::var("AIRPLAY_VOLUME_DB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| self.start_volume(classic_volume))
+            .clamp(-144.0_f32, 0.0_f32);
         if let Err(e) = rtsp.set_volume(volume_db).await {
             tracing::warn!("SET_PARAMETER volume failed: {e}");
         } else {
@@ -1100,6 +1095,7 @@ impl AirPlaySession {
         let rtsp_for_keepalive = arc_rtsp.clone();
         let ka_flag = self.keepalive_ok.clone();
         let airserver_ka = matches!(device.receiver_kind(), ReceiverKind::AirServer);
+        let keepalive_receiver = rtsp_addr;
         self.keepalive_task = Some(tokio::spawn(async move {
             // HomePod: /feedback every 3s.
             // AirServer HAP: /feedback every 5s (no DMAP refresh).
@@ -1115,45 +1111,50 @@ impl AirPlaySession {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             let mut ok_n: u64 = 0;
+            let mut last_success = std::time::Instant::now();
+            let mut last_slow_warning: Option<std::time::Instant> = None;
+            let method = if classic_ka { "OPTIONS" } else { "/feedback" };
             loop {
                 interval.tick().await;
+                let lock_started = std::time::Instant::now();
                 let mut guard = rtsp_for_keepalive.lock().await;
+                let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
                 if !guard.has_active_session() {
+                    tracing::warn!(receiver = %keepalive_receiver, method, lock_wait_ms,
+                        last_success_age_ms = last_success.elapsed().as_millis() as u64,
+                        "RTSP keepalive stopped: control session unavailable");
                     ka_flag.store(false, Ordering::Relaxed);
                     break;
                 }
-                if classic_ka {
-                    match guard.send_options().await {
-                        Ok(()) => {
-                            ok_n += 1;
-                            // First few at info; rest debug so keepalive lines don't look causal next to audio glitches.
-                            if ok_n <= 3 {
-                                tracing::info!("RTSP OPTIONS keepalive ok (#{ok_n})");
-                            } else if ok_n % 30 == 0 {
-                                tracing::debug!("RTSP OPTIONS keepalive ok (#{ok_n})");
-                            }
+                let request_started = std::time::Instant::now();
+                let response = if classic_ka { guard.send_options().await } else { guard.feedback().await };
+                let elapsed_ms = request_started.elapsed().as_millis() as u64;
+                match response {
+                    Ok(()) => {
+                        ok_n += 1;
+                        last_success = std::time::Instant::now();
+                        if (elapsed_ms >= 250 || lock_wait_ms >= 250)
+                            && last_slow_warning.is_none_or(|t| t.elapsed() >= StdDuration::from_secs(30)) {
+                            tracing::warn!(receiver = %keepalive_receiver, method, elapsed_ms, lock_wait_ms,
+                                "RTSP keepalive delayed but succeeded");
+                            last_slow_warning = Some(std::time::Instant::now());
                         }
-                        Err(e) => {
-                            tracing::warn!("RTSP OPTIONS keepalive failed: {e}");
-                            ka_flag.store(false, Ordering::Relaxed);
-                            break;
+                        if ok_n <= 3 {
+                            tracing::info!(receiver = %keepalive_receiver, elapsed_ms, lock_wait_ms,
+                                "RTSP {method} keepalive ok (#{ok_n})");
+                        } else if ok_n % 30 == 0 {
+                            // One low-volume heartbeat every 90 s on HomePod, without audio or keys.
+                            tracing::info!(receiver = %keepalive_receiver, elapsed_ms, lock_wait_ms,
+                                successful_checks = ok_n, "RTSP keepalive healthy");
                         }
                     }
-                } else {
-                    match guard.feedback().await {
-                        Ok(()) => {
-                            ok_n += 1;
-                            if ok_n <= 3 {
-                                tracing::info!("RTSP /feedback ok (#{ok_n})");
-                            } else if ok_n % 30 == 0 {
-                                tracing::debug!("RTSP /feedback ok (#{ok_n})");
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!("RTSP /feedback failed: {e}");
-                            ka_flag.store(false, Ordering::Relaxed);
-                            break;
-                        }
+                    Err(e) => {
+                        tracing::warn!(receiver = %keepalive_receiver, method, elapsed_ms, lock_wait_ms,
+                            successful_checks = ok_n,
+                            last_success_age_ms = last_success.elapsed().as_millis() as u64,
+                            "RTSP keepalive failed: {e:#}");
+                        ka_flag.store(false, Ordering::Relaxed);
+                        break;
                     }
                 }
             }
@@ -1165,12 +1166,13 @@ impl AirPlaySession {
         self.emit_event(SessionEvent::StatusChanged(ConnectionStatus::Connected));
         self.emit_event(SessionEvent::DeviceChanged(Some(device.clone())));
 
-        if let Some(vol) = self
-            .last_device
-            .as_ref()
-            .and_then(|d| self.last_volumes.get(&d.name).copied())
-            .or(self.last_volume)
-        {
+        // A previously cached volume by display name could belong to another room.
+        let restore = if self.has_volume_preference {
+            Some(volume_db)
+        } else {
+            self.last_volumes.get(&device.name).copied().or(self.last_volume)
+        };
+        if let Some(vol) = restore {
             let _ = self.best_effort_set_volume(vol).await;
         }
 
@@ -1354,7 +1356,12 @@ impl AirPlaySession {
 
     /// Preferred volume in dB applied on the next successful connect (and via set_volume while live).
     pub fn set_preferred_volume_db(&mut self, db: f32) {
+        self.has_volume_preference = true;
         self.preferred_volume_db = db.clamp(-144.0, 0.0);
+    }
+
+    fn start_volume(&self, classic: bool) -> f32 {
+        if classic && !self.has_volume_preference { -20.0 } else { self.preferred_volume_db }
     }
 
     /// Render delay for the RTP sender (latency profile). Applied on next connect.
@@ -1848,6 +1855,17 @@ pub fn latency_bounds_for_render_delay(render_delay_ms: u64) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::latency_bounds_for_render_delay;
+
+    #[test]
+    fn explicit_room_volume_and_mute_apply_to_classic_and_modern_sessions() {
+        let mut session = super::AirPlaySession::new(super::SenderConfig::default());
+        assert_eq!(session.start_volume(true), -20.0);
+        for volume in [-24.0, -144.0] {
+            session.set_preferred_volume_db(volume);
+            assert_eq!(session.start_volume(true), volume);
+            assert_eq!(session.start_volume(false), volume);
+        }
+    }
 
     #[test]
     fn latency_bounds_scale_with_profile() {

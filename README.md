@@ -1,71 +1,58 @@
-# airplay-sender
+# HomeCast
 
-**HomeCast** — Windows app that sends PC system audio to HomePod / Xbox AirServer, and can advertise this PC as an AirPlay speaker.
+Play audio from your Windows PC on a HomePod or an Xbox running AirServer. Send a single app or everything you hear. You can also use your PC as an AirPlay speaker for an iPhone or another PC.
 
-- System audio via **native WASAPI loopback** (default Speakers/Headphones — no virtual cable)
-- Lossless ALAC 44.1 kHz; HomePod uses ChaCha RTP, Xbox uses FairPlay AES-CBC
-- HAP pair (PIN 3939) or optional HomePod access password in Settings
-- Incoming AirPlay (iPhone / another HomeCast PC) with RTP/NTP play clock for lyric sync
+**[Download HomeCast for Windows](https://github.com/g7cr6x6d6q-wq/homecast/releases/latest/download/HomeCast-windows.zip)** · [Release notes](https://github.com/g7cr6x6d6q-wq/homecast/releases/latest) · [Build from source](#build-from-source)
 
-Built on patterns from [airplay2-rs](https://github.com/lmcgartland/airplay2-rs) and [AirSend](https://github.com/Pabldi08/AirSend).
+Windows 10 or 11, 64-bit. No virtual audio driver required. Single-app capture requires Windows 11 or Windows build 20348 or later.
 
-## Status
+## Play audio on a speaker
 
-| Path | Status |
-|------|--------|
-| **This PC → HomePod Mini** (HAP + ChaCha) | Working |
-| **This PC → Xbox AirServer** (FairPlay RAOP) | Working |
-| **iPhone / other PC → this PC** (inbound speaker) | Working (ALAC / AAC-LC; AAC-ELD best-effort) |
+1. Extract the entire ZIP. Open the **HomeCast** folder and run **homecast.exe**. Keep **fairplay_sap.exe** beside it for Xbox playback.
+2. Connect your PC and speaker to the same local network. For Xbox, open AirServer first.
+3. Choose a speaker and click **Connect to speaker**. Play something on your PC.
 
-## Quick Start
+By default, HomeCast sends all system audio, including notifications. Sound also plays on the PC. To keep notifications private, open **Settings → Capture → One app**, choose your music app or browser, then click **Switch source**. Browser capture includes all tabs.
+
+The bottom of the player shows where your audio is going. Selecting another room lets you preview the choice. Click **Switch to** to move playback.
+
+## Use your PC as a speaker
+
+Open **Settings → Receive** and turn on **Advertise as AirPlay speaker**. On your iPhone, open Control Center, tap AirPlay and choose the PC's speaker name. If prompted for a pairing PIN, enter **3939**. Turn advertising off when you no longer want the PC to appear on the network.
+
+## Make it yours
+
+| I want to… | Where to go |
+| --- | --- |
+| Pin a favorite or give a speaker a nickname | **Settings → Speakers**. HomeCast remembers volume and latency for each room. |
+| Reduce delay or smooth out dropouts | **Settings → Playback**. Start with Normal. Try Low for less delay or Stable for unreliable Wi-Fi, then reconnect. |
+| Pick a compact or side-by-side player | **Settings → Layout** |
+| Change theme or keep casting with the window closed | **Settings → Appearance**. Enable **Close to tray** and click the tray icon to return. |
+| Choose what happens at launch | **Settings → General**. Auto-connect uses the last connected speaker. Auto-reconnect retries a lost connection. |
+
+**Keyboard shortcuts** — Press **Ctrl + comma** for Settings and **Esc** to go back. Use **↑** and **↓** to select a speaker and **Enter** to connect.
+
+## Troubleshooting
+
+- **Speaker missing?** Check that both devices are on the same network, then refresh the speaker list. Guest networks and VPNs can prevent discovery.
+- **HomePod asks for a password?** Enter the AirPlay password in **Settings → Speaker password**. Windows protects it for your account. The incoming pairing PIN is separate.
+- **Can't find an app?** Play audio in it briefly, then click **Refresh apps**. [More about single-app capture](docs/APPLICATION_AUDIO.md)
+- **Need help?** Open **Settings → Advanced → Preview diagnostics**. Review the summary before sharing it. Raw logs can contain device names and network addresses.
+
+[AirServer setup](docs/AIRSERVER.md) · [Latency guide](docs/LATENCY_TUNING.md) · [Connection recovery](docs/CONNECTION_RECOVERY.md)
+
+## Build from source
+
+Install Git, stable Rust for Windows MSVC and the Visual Studio C++ build tools. From PowerShell, run the following commands.
 
 ```powershell
-cd C:\Users\av143\Grok\airplay-sender
-cargo run -p homecast --release
+git clone https://github.com/g7cr6x6d6q-wq/homecast.git
+cd homecast
+cargo run --locked --release -p homecast
 ```
 
-Or package a folder + Start Menu shortcut:
+Run the tests with `cargo test --locked --workspace`. See the [setup guide](docs/SETUP.md) and [contributing guide](CONTRIBUTING.md) for development details.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1
-# → dist\HomeCast\homecast.exe + fairplay_sap.exe
-```
+## Credits and license
 
-### Send to HomePod
-Home app → Speakers & TV → Anyone on the Same Network. Password **off**, or set the password under HomeCast **Settings → Speaker password**. Receiver mode **Auto** or **HomePod** → Connect.
-
-### Send to Xbox / AirServer
-1. AirServer on the Xbox, same LAN.
-2. `fairplay_sap.exe` next to `homecast.exe` (release build / package script copies it).
-3. Receiver mode **Auto** or **AirServer / Xbox** (not Legacy ladder).
-4. Connect → play PC audio.
-
-### Receive on this PC
-Settings → **Advertise as AirPlay speaker**. PIN **3939** if asked.  
-Another PC: run HomeCast there and pick this name (this copy will not send to itself).  
-iPhone: Control Center → AirPlay → this name. Incoming audio follows the sender clock so Apple Music lyrics line up.
-
-### Settings worth knowing
-| Setting | Where |
-|---------|--------|
-| What you hear (capture device) | Settings → Capture — live switch while connected |
-| Cast one application | Settings → Capture → One app — isolates an app and its children; [guide](docs/APPLICATION_AUDIO.md) |
-| Player layout | Settings → Layout — Compact player or Split view; saved across launches |
-| Speaker password | Settings → Speaker password |
-| Latency Low / Normal / Stable | Send to HomePod/Xbox only (next Connect) |
-| Start with Windows / Start Menu shortcut | Settings → General |
-| Logs | `%AppData%\HomeCast\HomeCast\config\logs\homecast.log` |
-| Settings file | `%AppData%\HomeCast\HomeCast\config\settings.json` |
-
-HomeCast does **not** mute PC speakers while sending (loopback needs that mix). Use headphones or turn the amp down.
-
-## Docs
-
-- [docs/SETUP.md](docs/SETUP.md)
-- [docs/AIRSERVER.md](docs/AIRSERVER.md) — Xbox / AirServer
-- [docs/LATENCY_TUNING.md](docs/LATENCY_TUNING.md)
-- [docs/AUDIO_CAPTURE.md](docs/AUDIO_CAPTURE.md)
-
-## License
-
-GPL-2.0-only (compatible with upstream airplay2-rs crates). `fairplay_sap.exe` is LGPL-3.0-or-later.
+HomeCast builds on [airplay2-rs](https://github.com/lmcgartland/airplay2-rs) and AirSend. HomeCast uses [GPL-2.0-only](LICENSE). The [AirServer helper](native/fairplay-sap/README.md) uses LGPL-3.0-or-later.
